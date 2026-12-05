@@ -2,10 +2,6 @@
 
 Tamamen tarayıcı (istemci) üzerinde çalışan, sıfır sunucu bağımlılıklı sınav/belge tarama uygulaması.
 
-## Canlı Uygulama (GitHub Pages HTTPS)
-- **Canlı Adres:** https://berkdepo03.github.io/captureBestPaper/
-- Gerçek HTTPS üzerinde çalıştığı için telefon kamerası sertifika uyarısı olmadan doğrudan açılır.
-
 ## Öne Çıkan Özellikler
 - **Tam Ekran Canlı AI Çekim:** Gerçek zamanlı kenar boşluğu (margin) simetri denetimi, mavi kağıt algılama, yeşil/amber/kırmızı boşluk kılavuzu ve büyük yön okları.
 - **5 Kare Otomatik Seri Çekim & Onay Akışı:** En keskin üst+alt kareyi seçer, tam ekranda **`Bulanıklık Kontrolü`** (%225 sol-üst köşe yakınlaştırma + çapraz sağ-alt köşe kontrolü) ile **`Tamam` / `Yeniden Çek`** onayı sunar.
