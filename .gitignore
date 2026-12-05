@@ -1,7 +1,8 @@
 node_modules/
 dist/
 .dev-certs/
-tara/
+tara/*
+!tara/.gitkeep
 .env
 *.local
 *.log
