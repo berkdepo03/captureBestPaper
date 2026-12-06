@@ -1426,7 +1426,7 @@ const LiveCameraAiOverlay: React.FC<LiveCameraAiOverlayProps> = ({
         <div className="absolute bottom-2 inset-x-2 flex flex-wrap items-center justify-center gap-1.5 pointer-events-none">
           <span
             className={`px-2.5 py-1 rounded-md text-[11px] font-bold border ${
-              Math.abs(framing.verticalBalanceDiff) <= 0.065
+              Math.abs(framing.verticalBalanceDiff) <= 0.16
                 ? 'bg-emerald-900 border-emerald-400 text-emerald-100'
                 : 'bg-slate-900 border-rose-400 text-rose-100'
             }`}
@@ -1436,7 +1436,7 @@ const LiveCameraAiOverlay: React.FC<LiveCameraAiOverlayProps> = ({
           </span>
           <span
             className={`px-2.5 py-1 rounded-md text-[11px] font-bold border ${
-              Math.abs(framing.horizontalBalanceDiff) <= 0.058
+              Math.abs(framing.horizontalBalanceDiff) <= 0.085
                 ? 'bg-emerald-900 border-emerald-400 text-emerald-100'
                 : 'bg-slate-900 border-rose-400 text-rose-100'
             }`}

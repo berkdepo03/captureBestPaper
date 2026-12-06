@@ -4657,13 +4657,13 @@ export function evaluateLiveFramingGuidance(
   const tooFar = primaryCoverage < minPrimaryCov || areaRatio < minRequiredArea;
   const veryFar = primaryCoverage < farCriticalCov || areaRatio < minRequiredArea * 0.65;
 
-  // Üst/Alt ve Sol/Sağ simetri farkları (üst yazıların odakta kalması için dengeli tolerans)
+  // Üst/Alt ve Sol/Sağ simetri farkları (9:16 dikey telefonda A4 kağıdının doğal üst/alt payına uyumlu dengeli tolerans)
   const vDiff = marginTop - marginBottom; // >0 => üst boşluk fazla (kağıt aşağıda)
   const hDiff = marginLeft - marginRight; // >0 => sol boşluk fazla (kağıt sağda)
-  const vIdealTol = 0.065;
-  const vSevereTol = 0.12;
-  const hIdealTol = 0.058;
-  const hSevereTol = 0.105;
+  const vIdealTol = 0.16;
+  const vSevereTol = 0.24;
+  const hIdealTol = 0.085;
+  const hSevereTol = 0.14;
 
   const vUnbalanced = Math.abs(vDiff) > vIdealTol;
   const vSeverelyUnbalanced = Math.abs(vDiff) > vSevereTol;

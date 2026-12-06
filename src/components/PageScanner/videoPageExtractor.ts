@@ -590,8 +590,8 @@ export class VideoPageExtractorEngine {
 
       this.liveLastIdleTelemetryPhase = null;
 
-      // KRİTİK: İki aşamalı GPU->CPU 384px en-boy oranı korumalı örnekleyici (~50x daha az bant genişliği, yüksek kenar doğruluğu!)
-      const sample = this.sampleAnalysisFrame(videoEl, undefined, undefined, 384);
+      // KRİTİK: İki aşamalı GPU->CPU 480px en-boy oranı korumalı örnekleyici (eski kararlı 480px AI çözünürlüğü + GPU hızı!)
+      const sample = this.sampleAnalysisFrame(videoEl, undefined, undefined, 480);
       if (!sample) return;
 
       const curCoarse = computeCoarseGrid32x24(sample.gray, sample.width, sample.height);
@@ -607,8 +607,8 @@ export class VideoPageExtractorEngine {
       this.liveLastMotionRatio = coreRatio;
       this.liveLastSharpness = computeLaplacianVariance(sample.gray, sample.width, sample.height);
 
-      // Asenkron YOLO11-Çapalı Hibrit AI Köşe Tespiti (masa/zemin taşmasını engeller, akıcı takip sağlar)
-      if (!this.liveCornerDetectInFlight && !this.workerBusy && nowMs - this.liveLastAiCornerMs >= 200) {
+      // Asenkron Tam YOLO11 + DocAligner AI Köşe Tespiti (ayrı Worker iş parçacığında, UI'ı bloklamadan %100 kesin!)
+      if (!this.liveCornerDetectInFlight && !this.workerBusy && nowMs - this.liveLastAiCornerMs >= 160) {
         this.liveCornerDetectInFlight = true;
         this.liveLastAiCornerMs = nowMs;
         const copy = new Uint8ClampedArray(sample.rgba);
@@ -825,8 +825,8 @@ export class VideoPageExtractorEngine {
   private updateLiveQuadCache(hasDoc: boolean, nextQuad: PageQuad | null): void {
     if (!hasDoc || !nextQuad) {
       this.liveMissedQuadStreak++;
-      // Tek karelik odak dalgalanmasında mavi dörtgeni titretmemek için 3 ardışık kaçırmaya kadar koru
-      if (this.liveMissedQuadStreak < 3 && this.liveSmoothedQuad) {
+      // Tek karelik odak dalgalanmasında mavi dörtgeni titretmemek için yalnızca 1 ardışık kaçırmaya kadar koru
+      if (this.liveMissedQuadStreak < 2 && this.liveSmoothedQuad) {
         return;
       }
       this.liveHasDocCache = false;
@@ -975,8 +975,7 @@ export class VideoPageExtractorEngine {
             const sImg = stripCtx.getImageData(0, 0, STRIP_W, STRIP_H * 3);
             const nSp = computeNativeQuadStripsFocusScore(sImg.data, STRIP_W, STRIP_H);
             if (nSp.compositeScore > 0) {
-              nativeSharpScore =
-                (nSp.topScore * 0.45 + nSp.botScore * 0.30 + nSp.midScore * 0.25) * 100;
+              nativeSharpScore = nSp.compositeScore * 100;
             }
           }
         }
@@ -1123,13 +1122,11 @@ export class VideoPageExtractorEngine {
       const prevCount = this.pages.length;
       const prevDup = this.skippedDuplicateCount;
       // KRİTİK: Asla [0.04..0.96] ham kamera karesine düşme!
-      // Her zaman tam YOLO11 + ROI DocAligner kağıt ayıklaması çalışır; manuel deklanşörde yalnızca
-      // video-geçiş sert filtreleri (manualAllowSoftGuards) esnetilir, kağıt gövdesi ve 4 köşe kesimi korunur!
+      // Her zaman tam YOLO11 + ROI DocAligner kağıt ayıklaması ve tüm 5 kağıt/el koruyucusu çalışır!
       const ok = await this.handleCandidateCapture(bestCandidate, {
         forceManualCapture: forceManual,
         sawEmptySceneTransition: !this.lastCapturedSampleCoarse,
         qualityScore: bestCandidate.qualityScore,
-        manualAllowSoftGuards: forceManual,
         preEncodedOrigBlobPromise: origBlobPromise,
       });
 

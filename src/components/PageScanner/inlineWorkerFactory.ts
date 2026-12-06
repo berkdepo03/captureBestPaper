@@ -22,7 +22,7 @@ import {
   warpPerspectiveRgba,
 } from './visionPipeline';
 
-export const WORKER_PIPELINE_REVISION = '2026.12.06-v37-stable-yolo-anchored';
+export const WORKER_PIPELINE_REVISION = '2026.12.06-v38-exact-cascade-restore';
 
 export interface WorkerInitStatus {
   executionProvider: 'webgpu' | 'wasm-mt' | 'wasm-st' | 'geometric-only';
@@ -550,7 +550,7 @@ async function detectWithYoloDoc(rgba, width, height) {
  * Girdi: [1, 3, 256, 256] OpenCV BGR ([B, G, R] / 255.0)
  * İsteğe bağlı roiBox verildiyse kağıt bölgesine odaklanarak köşe hassasiyetini 2 kat artırır.
  */
-async function detectWithDocAligner(rgba, width, height, roiBox, sampleMode) {
+async function detectWithDocAligner(rgba, width, height, roiBox) {
   if (!cornerSession) return null;
   const ort = self.ort;
   const size = 256;
@@ -568,76 +568,38 @@ async function detectWithDocAligner(rgba, width, height, roiBox, sampleMode) {
   const pxSpanX = rw * width;
   const pxSpanY = rh * height;
 
-  // Canlı vizör (320px GPU küçültülmüş) için ultra hızlı 1-piksel örnekleme (~16x hızlı),
-  // canlı yakalama için 2x2 anti-aliased (~4x hızlı), 4K video dosyası için tam 4x4 örnekleme:
-  if (sampleMode === "fast1") {
-    const stepX = pxSpanX / size;
-    const stepY = pxSpanY / size;
-    for (let y = 0; y < size; y++) {
-      const sy = Math.max(0, Math.min(height - 1, Math.floor(pxStartY + (y + 0.5) * stepY)));
-      const rowOff = sy * width;
-      const dstRow = y * size;
-      for (let x = 0; x < size; x++) {
-        const sx = Math.max(0, Math.min(width - 1, Math.floor(pxStartX + (x + 0.5) * stepX)));
-        const idx = (rowOff + sx) * 4;
-        const di = dstRow + x;
-        inputData[di] = rgba[idx + 2] * inv255;
-        inputData[plane + di] = rgba[idx + 1] * inv255;
-        inputData[2 * plane + di] = rgba[idx] * inv255;
-      }
-    }
-  } else if (sampleMode === "fast2") {
-    const inv4 = inv255 * 0.25;
-    for (let y = 0; y < size; y++) {
-      const sy0 = Math.max(0, Math.min(height - 1, Math.floor(pxStartY + ((y + 0.25) * pxSpanY) / size)));
-      const sy1 = Math.max(0, Math.min(height - 1, Math.floor(pxStartY + ((y + 0.75) * pxSpanY) / size)));
-      const rw0 = sy0 * width, rw1 = sy1 * width;
-      const dstRow = y * size;
-      for (let x = 0; x < size; x++) {
-        const sx0 = Math.max(0, Math.min(width - 1, Math.floor(pxStartX + ((x + 0.25) * pxSpanX) / size)));
-        const sx1 = Math.max(0, Math.min(width - 1, Math.floor(pxStartX + ((x + 0.75) * pxSpanX) / size)));
-        const i00 = (rw0 + sx0) * 4, i01 = (rw0 + sx1) * 4;
-        const i10 = (rw1 + sx0) * 4, i11 = (rw1 + sx1) * 4;
-        const di = dstRow + x;
-        inputData[di] = (rgba[i00 + 2] + rgba[i01 + 2] + rgba[i10 + 2] + rgba[i11 + 2]) * inv4;
-        inputData[plane + di] = (rgba[i00 + 1] + rgba[i01 + 1] + rgba[i10 + 1] + rgba[i11 + 1]) * inv4;
-        inputData[2 * plane + di] = (rgba[i00] + rgba[i01] + rgba[i10] + rgba[i11]) * inv4;
-      }
-    }
-  } else {
-    // 4x4 kutu-ortalamalı (anti-aliased) küçültme + OpenCV BGR kanal sırası (4K dokulu örtülerde Moiré'yi önler!)
-    const inv16 = inv255 * 0.0625;
-    for (let y = 0; y < size; y++) {
-      const sy0 = Math.max(0, Math.min(height - 1, Math.floor(pxStartY + ((y + 0.125) * pxSpanY) / size)));
-      const sy1 = Math.max(0, Math.min(height - 1, Math.floor(pxStartY + ((y + 0.375) * pxSpanY) / size)));
-      const sy2 = Math.max(0, Math.min(height - 1, Math.floor(pxStartY + ((y + 0.625) * pxSpanY) / size)));
-      const sy3 = Math.max(0, Math.min(height - 1, Math.floor(pxStartY + ((y + 0.875) * pxSpanY) / size)));
-      const rw0 = sy0 * width, rw1 = sy1 * width, rw2 = sy2 * width, rw3 = sy3 * width;
-      for (let x = 0; x < size; x++) {
-        const sx0 = Math.max(0, Math.min(width - 1, Math.floor(pxStartX + ((x + 0.125) * pxSpanX) / size)));
-        const sx1 = Math.max(0, Math.min(width - 1, Math.floor(pxStartX + ((x + 0.375) * pxSpanX) / size)));
-        const sx2 = Math.max(0, Math.min(width - 1, Math.floor(pxStartX + ((x + 0.625) * pxSpanX) / size)));
-        const sx3 = Math.max(0, Math.min(width - 1, Math.floor(pxStartX + ((x + 0.875) * pxSpanX) / size)));
+  // 4x4 kutu-ortalamalı (anti-aliased) küçültme + OpenCV BGR kanal sırası (4K dokulu örtülerde Moiré'yi önler!)
+  const inv16 = inv255 * 0.0625;
+  for (let y = 0; y < size; y++) {
+    const sy0 = Math.max(0, Math.min(height - 1, Math.floor(pxStartY + ((y + 0.125) * pxSpanY) / size)));
+    const sy1 = Math.max(0, Math.min(height - 1, Math.floor(pxStartY + ((y + 0.375) * pxSpanY) / size)));
+    const sy2 = Math.max(0, Math.min(height - 1, Math.floor(pxStartY + ((y + 0.625) * pxSpanY) / size)));
+    const sy3 = Math.max(0, Math.min(height - 1, Math.floor(pxStartY + ((y + 0.875) * pxSpanY) / size)));
+    const rw0 = sy0 * width, rw1 = sy1 * width, rw2 = sy2 * width, rw3 = sy3 * width;
+    for (let x = 0; x < size; x++) {
+      const sx0 = Math.max(0, Math.min(width - 1, Math.floor(pxStartX + ((x + 0.125) * pxSpanX) / size)));
+      const sx1 = Math.max(0, Math.min(width - 1, Math.floor(pxStartX + ((x + 0.375) * pxSpanX) / size)));
+      const sx2 = Math.max(0, Math.min(width - 1, Math.floor(pxStartX + ((x + 0.625) * pxSpanX) / size)));
+      const sx3 = Math.max(0, Math.min(width - 1, Math.floor(pxStartX + ((x + 0.875) * pxSpanX) / size)));
 
-        let rS = 0, gS = 0, bS = 0;
-        const rows4 = [rw0, rw1, rw2, rw3];
-        const cols4 = [sx0, sx1, sx2, sx3];
-        for (let ry = 0; ry < 4; ry++) {
-          const ro = rows4[ry];
-          for (let rx = 0; rx < 4; rx++) {
-            const idx = (ro + cols4[rx]) * 4;
-            rS += rgba[idx];
-            gS += rgba[idx + 1];
-            bS += rgba[idx + 2];
-          }
+      let rS = 0, gS = 0, bS = 0;
+      const rows4 = [rw0, rw1, rw2, rw3];
+      const cols4 = [sx0, sx1, sx2, sx3];
+      for (let ry = 0; ry < 4; ry++) {
+        const ro = rows4[ry];
+        for (let rx = 0; rx < 4; rx++) {
+          const idx = (ro + cols4[rx]) * 4;
+          rS += rgba[idx];
+          gS += rgba[idx + 1];
+          bS += rgba[idx + 2];
         }
-
-        const di = y * size + x;
-        // KRİTİK: DocAligner upstream modeli BGR kanal sırası bekler!
-        inputData[di] = bS * inv16;
-        inputData[plane + di] = gS * inv16;
-        inputData[2 * plane + di] = rS * inv16;
       }
+
+      const di = y * size + x;
+      // KRİTİK: DocAligner upstream modeli BGR kanal sırası bekler!
+      inputData[di] = bS * inv16;
+      inputData[plane + di] = gS * inv16;
+      inputData[2 * plane + di] = rS * inv16;
     }
   }
 
@@ -3713,114 +3675,6 @@ function analyzeInk(rgba, width, height) {
   };
 }
 
-function hasQuickPaperInterior(rgba, width, height, quad) {
-  if (!quad || width < 32 || height < 32) return false;
-  const tl = quad[0], tr = quad[1], br = quad[2], bl = quad[3];
-  let neutralBright = 0, highChroma = 0, darkCnt = 0, tot = 0;
-  for (let iv = 2; iv < 10; iv++) {
-    const v = (iv + 0.5) / 12;
-    for (let iu = 2; iu < 10; iu++) {
-      const u = (iu + 0.5) / 12;
-      const nx = (1 - u) * (1 - v) * tl.x + u * (1 - v) * tr.x + u * v * br.x + (1 - u) * v * bl.x;
-      const ny = (1 - u) * (1 - v) * tl.y + u * (1 - v) * tr.y + u * v * br.y + (1 - u) * v * bl.y;
-      const px = Math.max(0, Math.min(width - 1, Math.round(nx * (width - 1))));
-      const py = Math.max(0, Math.min(height - 1, Math.round(ny * (height - 1))));
-      const si = (py * width + px) * 4;
-      const r = rgba[si], g = rgba[si + 1], b = rgba[si + 2];
-      const lum = (77 * r + 150 * g + 29 * b) >> 8;
-      const ch = Math.max(r, g, b) - Math.min(r, g, b);
-      tot++;
-      if (lum >= 92 && ch <= 70) neutralBright++;
-      if (ch >= 72) highChroma++;
-      if (lum < 76) darkCnt++;
-    }
-  }
-  return tot > 0 && neutralBright / tot >= 0.48 && highChroma / tot <= 0.18 && darkCnt / tot <= 0.28;
-}
-
-let liveYoloAnchor = null;
-
-function quadToBbox(quad) {
-  return {
-    x1: Math.min(quad[0].x, quad[1].x, quad[2].x, quad[3].x),
-    y1: Math.min(quad[0].y, quad[1].y, quad[2].y, quad[3].y),
-    x2: Math.max(quad[0].x, quad[1].x, quad[2].x, quad[3].x),
-    y2: Math.max(quad[0].y, quad[1].y, quad[2].y, quad[3].y)
-  };
-}
-
-/**
- * Canlı Vizör YOLO11-Çapalı Hibrit Köşe İzleyici:
- * - Boş zemin veya masa kenarına taşmayı %100 önlemek için YOLO11 belge kutusunu çapa (anchor) olarak kilitler.
- * - Ara karelerde (<900 ms) yalnızca kilitli YOLO11 ROI kutusu içinde 256x256 DocAligner (~40 ms) çalıştırır ve
- *   IoU >= 0.55 + kağıt gövdesi + kenar sıkılaştırması ile doğrular.
- * - Kağıt hareket ettiğinde veya çapa süresi dolduğunda tam YOLO11+DocAligner kaskadıyla yeniden kilitlenir.
- */
-async function detectLiveViewfinderCorners(srcRgba, width, height) {
-  const now = Date.now();
-  const canUseCachedRoi =
-    Boolean(liveYoloAnchor && liveYoloAnchor.hasDoc && liveYoloAnchor.bbox) &&
-    now - liveYoloAnchor.timestampMs < 900 &&
-    ortReady &&
-    Boolean(cornerSession) &&
-    cornerProfile !== "geometric-only" &&
-    cornerProfile !== "yolo-doc-v1";
-
-  if (canUseCachedRoi) {
-    try {
-      const rawB = liveYoloAnchor.bbox;
-      const rawBw = Math.max(0.1, rawB.x2 - rawB.x1);
-      const rawBh = Math.max(0.1, rawB.y2 - rawB.y1);
-      const roiBox = {
-        x1: Math.max(0.0, rawB.x1 - rawBw * 0.13),
-        y1: Math.max(0.0, rawB.y1 - rawBh * 0.13),
-        x2: Math.min(1.0, rawB.x2 + rawBw * 0.13),
-        y2: Math.min(1.0, rawB.y2 + rawBh * 0.13)
-      };
-      const roiDoc = await detectWithDocAligner(srcRgba, width, height, roiBox, "fast2");
-      if (
-        roiDoc &&
-        roiDoc.validQuad &&
-        quadBboxIoU(roiDoc.validQuad, rawB) >= 0.55 &&
-        hasQuickPaperInterior(srcRgba, width, height, roiDoc.validQuad) &&
-        !isSourceClippedMidSlide(srcRgba, width, height, roiDoc.validQuad)
-      ) {
-        liveYoloAnchor = {
-          hasDoc: true,
-          bbox: quadToBbox(roiDoc.validQuad),
-          timestampMs: liveYoloAnchor.timestampMs
-        };
-        return {
-          hasDocument: true,
-          cornersNormalized: roiDoc.validQuad,
-          confidence: roiDoc.confidence,
-          detectorUsed: "onnx-docaligner"
-        };
-      }
-    } catch (_cachedRoiErr) {
-      // Tam kaskada düş
-    }
-    // ROI içinde uyuşma bozulduysa çapayı sıfırla ve tam kaskadla yeniden doğrula
-    liveYoloAnchor = null;
-  }
-
-  const fullDet = await detectDocumentCascade(srcRgba, width, height);
-  if (fullDet && fullDet.hasDocument && fullDet.cornersNormalized) {
-    liveYoloAnchor = {
-      hasDoc: true,
-      bbox: quadToBbox(fullDet.cornersNormalized),
-      timestampMs: now
-    };
-  } else {
-    liveYoloAnchor = {
-      hasDoc: false,
-      bbox: null,
-      timestampMs: now
-    };
-  }
-  return fullDet;
-}
-
 let workerSerialChain = Promise.resolve();
 
 self.onmessage = function(ev) {
@@ -3838,7 +3692,6 @@ self.onmessage = function(ev) {
 async function handleWorkerMessage(msg) {
   if (msg.type === "INIT") {
     const p = msg.payload;
-    liveYoloAnchor = null;
     cornerProfile = p.cornerProfile || "docaligner-lcnet100";
     orientationConfidenceThreshold = p.orientationConfidenceThreshold || 0.84;
 
@@ -3908,7 +3761,7 @@ async function handleWorkerMessage(msg) {
       const srcRgba = new Uint8ClampedArray(req.rgbaBuffer);
       const width = req.width;
       const height = req.height;
-      const det = await detectLiveViewfinderCorners(srcRgba, width, height);
+      const det = await detectDocumentCascade(srcRgba, width, height);
       let hasDoc = Boolean(det && det.hasDocument && det.cornersNormalized);
       let corners = hasDoc ? det.cornersNormalized : null;
       if (hasDoc && corners) {
@@ -3941,8 +3794,6 @@ async function handleWorkerMessage(msg) {
 
   if (msg.type === "PROCESS_FRAME") {
     const req = msg.payload;
-    // Her gerçek çekim sonrasında canlı vizör ROI çapasını sıfırla ki sıradaki kağıt sıfırdan kilitlensin
-    liveYoloAnchor = null;
     try {
       const srcRgba = new Uint8ClampedArray(req.rgbaBuffer);
       const width = req.width;
@@ -4021,18 +3872,15 @@ async function handleWorkerMessage(msg) {
 
       // Gerçek Kağıt Yüzeyi (Albedo/Krominans) + Kadraj Kenarı Yarım Yığın Kontrolü:
       // Boş siyah timsah derisi masa (new1080), beyaz çarşaf ve çiçekli örtü (new4k) sahnelerini %100 reddeder!
-      // Manuel deklanşörde dahi gerçek kağıt gövdesi (verifyWarpedPaperBody) zorunludur; yalnızca video geçiş
-      // koruyucuları (el/sliver/eğiklik) esnetilir ki kağıt asla ham 9:16 kareye düşmeden tam 4 köşesinden kesilsin!
       const fullBorderHandScan = hasOuterDarkOrVividScene(srcRgba, width, height);
-      const failedPaperBody =
-        !verifyWarpedPaperBody(warped.rgba, warped.width, warped.height) ||
-        hasSevereResidualSkew(warped.rgba, warped.width, warped.height) ||
-        isWarpedEdgeSliver(warped.rgba, warped.width, warped.height, cornersNormalized);
-      const failedStrictGuards =
-        !req.manualAllowSoftGuards &&
-        (hasWarpedHandIntrusion(warped.rgba, warped.width, warped.height, fullBorderHandScan) ||
-          hasPerimeterHandBridge(srcRgba, width, height, cornersNormalized));
-      if (!req.overrideCornersNormalized && (failedPaperBody || failedStrictGuards)) {
+      if (
+        !req.overrideCornersNormalized &&
+        (!verifyWarpedPaperBody(warped.rgba, warped.width, warped.height) ||
+          hasSevereResidualSkew(warped.rgba, warped.width, warped.height) ||
+          isWarpedEdgeSliver(warped.rgba, warped.width, warped.height, cornersNormalized) ||
+          hasWarpedHandIntrusion(warped.rgba, warped.width, warped.height, fullBorderHandScan) ||
+          hasPerimeterHandBridge(srcRgba, width, height, cornersNormalized))
+      ) {
         self.postMessage({
           type: "PROCESS_DONE",
           payload: {
