@@ -774,6 +774,25 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
             </div>
           </section>
 
+          {sourceTab === 'video' && pages.length > 0 && !isProcessingVideo && (
+            <div className="bg-amber-50 border border-amber-300 rounded-xl px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap text-xs text-amber-950">
+              <span>
+                Galeride halihazırda <strong>{pages.length} sayfa</strong> bulunuyor. Yeni seçeceğiniz
+                videonun sayfaları bu listeye eklenir; sıfırdan taramak için önce galeriyi temizleyin.
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  void engineRef.current?.clearAllPages();
+                  setRestoredCountNotice(0);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-amber-900 text-white font-bold hover:bg-amber-800 transition-colors cursor-pointer shrink-0"
+              >
+                Mevcut {pages.length} Sayfayı Temizle
+              </button>
+            </div>
+          )}
+
           {/* CANLI VİZÖR VEYA VİDEO SEÇİM ALANI */}
           <LiveCaptureStage
             sourceTab={sourceTab}

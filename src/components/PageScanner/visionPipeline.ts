@@ -2496,13 +2496,18 @@ function trimGlossyDeskGlareFromQuad(
   const ordered = orderQuadClockwise(quad);
   const [tl, tr, br, bl] = ordered;
 
-  // Yalnızca kadraj sınırına taşmış kenarlarda (parlak masa yansımasının Otsu eşiğini kenara
-  // kadar çektiği durumlarda) kontrol yap — mat masada temiz duran dörtgenlere dokunma!
-  const nearTop = Math.min(tl.y, tr.y) <= 0.032;
-  const nearBot = Math.max(bl.y, br.y) >= 0.968;
-  const nearLeft = Math.min(tl.x, bl.x) <= 0.032;
-  const nearRight = Math.max(tr.x, br.x) >= 0.968;
-  if (!nearTop && !nearBot && !nearLeft && !nearRight) return null;
+  // Yalnızca kadraj sınırına yaklaşmış veya parlak masa yansımasının tek köşeyi dışarı
+  // çektiği (yamuk köşe kulağı) durumlarda kontrol yap — mat masada temiz duran dörtgenlere dokunma!
+  const nearTop = Math.min(tl.y, tr.y) <= 0.055;
+  const nearBot = Math.max(bl.y, br.y) >= 0.945;
+  const nearLeft = Math.min(tl.x, bl.x) <= 0.055;
+  const nearRight = Math.max(tr.x, br.x) >= 0.945;
+  const hasSkewedCornerEar =
+    Math.abs(tl.y - tr.y) >= 0.042 ||
+    Math.abs(bl.y - br.y) >= 0.042 ||
+    Math.abs(tl.x - bl.x) >= 0.042 ||
+    Math.abs(tr.x - br.x) >= 0.042;
+  if (!nearTop && !nearBot && !nearLeft && !nearRight && !hasSkewedCornerEar) return null;
 
   const sampleUV = (u: number, v: number) => {
     const nx =
@@ -2630,9 +2635,6 @@ function trimGlossyDeskGlareFromQuad(
   const trimL = findEdgeTrim('left', nearLeft);
   const trimR = findEdgeTrim('right', nearRight);
 
-  if (trimT < 0.015 && trimB < 0.015 && trimL < 0.015 && trimR < 0.015) {
-    return null;
-  }
   if (trimT + trimB > 0.38 || trimL + trimR > 0.38) {
     return null;
   }
@@ -2650,18 +2652,482 @@ function trimGlossyDeskGlareFromQuad(
       (1 - u) * v * bl.y,
   });
 
-  const candidateQuad: PageQuad = [
-    mapUV(trimL, trimT),
-    mapUV(1 - trimR, trimT),
-    mapUV(1 - trimR, 1 - trimB),
-    mapUV(trimL, 1 - trimB),
+  const baseQuad: PageQuad =
+    trimT >= 0.015 || trimB >= 0.015 || trimL >= 0.015 || trimR >= 0.015
+      ? [
+          mapUV(trimL, trimT),
+          mapUV(1 - trimR, trimT),
+          mapUV(1 - trimR, 1 - trimB),
+          mapUV(trimL, 1 - trimB),
+        ]
+      : [
+          { ...tl },
+          { ...tr },
+          { ...br },
+          { ...bl },
+        ];
+
+  // Tekil köşe parlama kulağı düzeltmesi: Tavan ışığı koyu ceviz/ahşap masada yalnızca tek bir
+  // köşeyi (ör. sol-üst tl.y=0.06, tr.y=0.15) parlama üçgeniyle dışarı çektiyse o köşeyi
+  // komşu temiz kağıt kenarı hizasına kadar içeri oturt!
+  const samplePtNorm = (nx: number, ny: number) => {
+    const px = Math.max(0, Math.min(width - 1, Math.round(nx * (width - 1))));
+    const py = Math.max(0, Math.min(height - 1, Math.round(ny * (height - 1))));
+    const si = (py * width + px) * 4;
+    const r = rgba[si]!;
+    const g = rgba[si + 1]!;
+    const b = rgba[si + 2]!;
+    const lum = (77 * r + 150 * g + 29 * b) >> 8;
+    const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+    const excessWarmRB = r - b - paperMedRB;
+    return lum >= paperMinLum * 0.94 && excessWarmRB <= 22 && chroma <= 64;
+  };
+
+  const cornerCleanRatio = (
+    c: Point2D,
+    adjH: Point2D,
+    adjV: Point2D
+  ): number => {
+    let hits = 0;
+    let tot = 0;
+    for (let iv = 1; iv <= 4; iv++) {
+      const fv = iv * 0.022;
+      for (let iu = 1; iu <= 4; iu++) {
+        const fu = iu * 0.022;
+        const nx = c.x + (adjH.x - c.x) * fu + (adjV.x - c.x) * fv;
+        const ny = c.y + (adjH.y - c.y) * fu + (adjV.y - c.y) * fv;
+        if (samplePtNorm(nx, ny)) hits++;
+        tot++;
+      }
+    }
+    return tot > 0 ? hits / tot : 1;
+  };
+
+  let snappedAnyCorner = false;
+  const qPts: [Point2D, Point2D, Point2D, Point2D] = [
+    { ...baseQuad[0] },
+    { ...baseQuad[1] },
+    { ...baseQuad[2] },
+    { ...baseQuad[3] },
+  ];
+  const cornerSpecs: ReadonlyArray<[number, number, number]> = [
+    [0, 1, 3], // TL -> adjH=TR, adjV=BL
+    [1, 0, 2], // TR -> adjH=TL, adjV=BR
+    [2, 3, 1], // BR -> adjH=BL, adjV=TR
+    [3, 2, 0], // BL -> adjH=BR, adjV=TL
   ];
 
+  for (const [ci, hi, vi] of cornerSpecs) {
+    const c = qPts[ci]!;
+    const adjH = qPts[hi]!;
+    const adjV = qPts[vi]!;
+    const cleanC = cornerCleanRatio(c, adjH, adjV);
+    if (cleanC >= 0.56) continue;
+    const oppClean = cornerCleanRatio(adjH, c, qPts[(ci + 2) % 4]!);
+    if (oppClean < 0.62) continue;
+
+    let bestPt: Point2D | null = null;
+    let bestCost = Infinity;
+    for (let sv = 0; sv <= 16; sv += 2) {
+      const fv = sv * 0.01;
+      for (let su = 0; su <= 10; su += 2) {
+        if (sv === 0 && su === 0) continue;
+        const fu = su * 0.01;
+        const cand: Point2D = {
+          x: c.x + (adjH.x - c.x) * fu + (adjV.x - c.x) * fv,
+          y: c.y + (adjH.y - c.y) * fu + (adjV.y - c.y) * fv,
+        };
+        const r = cornerCleanRatio(cand, adjH, adjV);
+        if (r >= 0.72) {
+          const cost = fv + fu * 1.15;
+          if (cost < bestCost) {
+            bestCost = cost;
+            bestPt = cand;
+          }
+        }
+      }
+    }
+    if (bestPt) {
+      qPts[ci] = bestPt;
+      snappedAnyCorner = true;
+    }
+  }
+
+  const didEdgeTrim =
+    trimT >= 0.015 || trimB >= 0.015 || trimL >= 0.015 || trimR >= 0.015;
+  if (!didEdgeTrim && !snappedAnyCorner) {
+    return null;
+  }
+
+  const candidateQuad: PageQuad = [qPts[0], qPts[1], qPts[2], qPts[3]];
   const validated = validateAndRepairDocumentQuad(candidateQuad, width, height);
   if (!validated) return null;
   const suit = evaluateFrameSuitability(rgba, width, height, validated, contrastDelta);
   if (!suit.hasPaperBody || suit.isSeverelyClipped) return null;
   return validated;
+}
+
+export interface GalleryFrameSuitabilityMetrics extends FrameSuitabilityMetrics {
+  hasInteriorHand: boolean;
+}
+
+/**
+ * Yalnızca "Galeriden Video Seç" boru hattı için gelişmiş kare uygunluk ve el/kesilme denetleyicisi.
+ * - Canlı kamera boru hattına (`evaluateFrameSuitability`) DOKUNMAZ.
+ * - 1) `detectLiveInteriorHandObstruction` ile kağıt içindeki gerçek el/parmağı kesin cezalandırır.
+ * - 2) Koyu/desenli zeminde kamera kenarından kesilmiş dar yarım kağıtları (aspect < 0.68) eler.
+ * - 3) Sıcak kahverengi/ceviz ahşap masalarda dış masanın insan teni sanılıp en net kareleri
+ *      `handPenalty=0.006` ile bozmasını önler (gerçek iç el/parmak engeli yine %100 reddedilir!).
+ */
+export function evaluateGalleryFrameSuitability(
+  rgba: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number,
+  quad: PageQuad,
+  contrastDelta = 24,
+  enableLocalFingertipBoost = false
+): GalleryFrameSuitabilityMetrics {
+  const base = evaluateFrameSuitability(
+    rgba,
+    width,
+    height,
+    quad,
+    contrastDelta,
+    enableLocalFingertipBoost
+  );
+  if (!base.hasPaperBody || base.isSeverelyClipped || width < 48 || height < 48) {
+    return { ...base, hasInteriorHand: false };
+  }
+
+  const ordered = orderQuadClockwise(quad);
+  const [tl, tr, br, bl] = ordered;
+
+  // 1) İç kağıt alanına giren gerçek el / parmak tespiti (masa renginden bağımsız!)
+  const hasInteriorHand = detectLiveInteriorHandObstruction(rgba, width, height, ordered);
+  let handPenalty: number = base.handPenalty;
+  let containmentWeight: number = base.containmentWeight;
+  let isSeverelyClipped: boolean = base.isSeverelyClipped;
+
+  if (hasInteriorHand) {
+    handPenalty = Math.min(handPenalty, 0.004);
+  }
+
+  // Kağıt merkez beyaz noktasını ve dış kenar arka plan spektrumunu ölç
+  const sampleUV = (u: number, v: number) => {
+    const nx =
+      (1 - u) * (1 - v) * tl.x +
+      u * (1 - v) * tr.x +
+      u * v * br.x +
+      (1 - u) * v * bl.x;
+    const ny =
+      (1 - u) * (1 - v) * tl.y +
+      u * (1 - v) * tr.y +
+      u * v * br.y +
+      (1 - u) * v * bl.y;
+    const px = Math.max(0, Math.min(width - 1, Math.round(nx * (width - 1))));
+    const py = Math.max(0, Math.min(height - 1, Math.round(ny * (height - 1))));
+    const si = (py * width + px) * 4;
+    const r = rgba[si]!;
+    const g = rgba[si + 1]!;
+    const b = rgba[si + 2]!;
+    const lum = (77 * r + 150 * g + 29 * b) >> 8;
+    const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+    return { r, g, b, lum, chroma };
+  };
+
+  let pRSum = 0;
+  let pGSum = 0;
+  let pBSum = 0;
+  let pLumSum = 0;
+  let pCnt = 0;
+  for (let iv = 8; iv < 22; iv += 2) {
+    const v = (iv + 0.5) / 32;
+    for (let iu = 9; iu < 23; iu += 2) {
+      const u = (iu + 0.5) / 32;
+      const pt = sampleUV(u, v);
+      if (pt.lum >= 112 && pt.chroma <= 62) {
+        pRSum += pt.r;
+        pGSum += pt.g;
+        pBSum += pt.b;
+        pLumSum += pt.lum;
+        pCnt++;
+      }
+    }
+  }
+
+  if (pCnt >= 10) {
+    const paperLum = pLumSum / pCnt;
+    const scaleR = 200 / Math.max(45, pRSum / pCnt);
+    const scaleG = 200 / Math.max(45, pGSum / pCnt);
+    const scaleB = 200 / Math.max(45, pBSum / pCnt);
+
+    let outerTot = 0;
+    let outerDark = 0;
+    let outerVivid = 0;
+    let outerWarmWood = 0;
+    const oStepX = Math.max(2, Math.floor(width / 32));
+    const oStepY = Math.max(2, Math.floor(height / 32));
+    const inspectOuter = (px: number, py: number) => {
+      const si = (py * width + px) * 4;
+      const r = rgba[si]!;
+      const g = rgba[si + 1]!;
+      const b = rgba[si + 2]!;
+      const lum = (77 * r + 150 * g + 29 * b) >> 8;
+      const wR = r * scaleR;
+      const wG = g * scaleG;
+      const wB = b * scaleB;
+      const dRG = wR - wG;
+      const dRB = wR - wB;
+      const dGB = wG - wB;
+      outerTot++;
+      if (Math.abs(dRG) >= 36) {
+        outerVivid++;
+      } else if (lum < Math.min(108, paperLum * 0.58)) {
+        outerDark++;
+        if (dRG >= 5.5 && dRG <= 36 && dRB >= 13 && dGB >= 3.0) {
+          outerWarmWood++;
+        }
+      }
+    };
+
+    for (let x = 0; x < width; x += oStepX) {
+      inspectOuter(x, Math.min(2, height - 1));
+      inspectOuter(x, Math.max(0, height - 3));
+    }
+    for (let y = 0; y < height; y += oStepY) {
+      inspectOuter(Math.min(2, width - 1), y);
+      inspectOuter(Math.max(0, width - 3), y);
+    }
+
+    // 2) Koyu/desenli zeminde sağ veya sol kamera kenarından kesilmiş dar A4 (v38 p11/p14) koruması
+    const hasDarkOrVividOuter =
+      outerTot > 0 && (outerDark + outerVivid) / outerTot >= 0.35;
+    if (hasDarkOrVividOuter) {
+      const wTopPx = Math.hypot((tr.x - tl.x) * width, (tr.y - tl.y) * height);
+      const wBotPx = Math.hypot((br.x - bl.x) * width, (br.y - bl.y) * height);
+      const hLeftPx = Math.hypot((bl.x - tl.x) * width, (bl.y - tl.y) * height);
+      const hRightPx = Math.hypot((br.x - tr.x) * width, (br.y - tr.y) * height);
+      const meanWPx = (wTopPx + wBotPx) * 0.5;
+      const meanHPx = Math.max(1, (hLeftPx + hRightPx) * 0.5);
+      const flushRight = tr.x >= 0.986 && br.x >= 0.986;
+      const flushLeft = tl.x <= 0.014 && bl.x <= 0.014;
+      if ((flushRight || flushLeft) && meanWPx / meanHPx < 0.68) {
+        const edgeX = flushLeft ? Math.min(2, width - 1) : Math.max(0, width - 3);
+        const cutLum = Math.max(115, paperLum * 0.65);
+        let run = 0;
+        let maxRun = 0;
+        let tot = 0;
+        for (let y = 0; y < height; y += 2) {
+          const si = (y * width + edgeX) * 4;
+          const r = rgba[si]!;
+          const g = rgba[si + 1]!;
+          const b = rgba[si + 2]!;
+          const lum = (77 * r + 150 * g + 29 * b) >> 8;
+          const ch = Math.max(r, g, b) - Math.min(r, g, b);
+          tot++;
+          if (lum >= cutLum && ch <= 54) {
+            run++;
+            if (run > maxRun) maxRun = run;
+          } else {
+            run = 0;
+          }
+        }
+        if (tot > 0 && maxRun / tot >= 0.45) {
+          isSeverelyClipped = true;
+          containmentWeight = 0.02;
+        }
+      }
+    }
+
+    // 3) Sıcak ceviz / kahverengi ahşap masa düzeltmesi:
+    // Dış karanlık piksellerin >= %35'i zaten sıcak kahverengi ahşap spektrumundaysa, dış masa
+    // köprüsü (`straddleBridgeBonus`/`envCornerSkin`) masanın kendisini el sanır!
+    // Bu masalarda yalnızca kağıdın GERÇEK İÇ [%6.5 .. %93.5] alanındaki el/parmağı cezalandır.
+    const isWarmWoodDesk =
+      outerDark >= 16 &&
+      outerVivid / Math.max(1, outerTot) < 0.14 &&
+      outerWarmWood / outerDark >= 0.35;
+
+    if (isWarmWoodDesk && !hasInteriorHand && handPenalty < 0.85) {
+      const G = 32;
+      const innerM = 0.068;
+      const innerSpan = 1 - innerM * 2;
+      const innerSkin = new Uint8Array(G * G);
+      for (let gy = 0; gy < G; gy++) {
+        const v = innerM + ((gy + 0.5) / G) * innerSpan;
+        for (let gx = 0; gx < G; gx++) {
+          const u = innerM + ((gx + 0.5) / G) * innerSpan;
+          const pt = sampleUV(u, v);
+          const wR = pt.r * scaleR;
+          const wG = pt.g * scaleG;
+          const wB = pt.b * scaleB;
+          const wLum = (77 * wR + 150 * wG + 29 * wB) / 256;
+          const dRG = wR - wG;
+          const dRB = wR - wB;
+          if (
+            wLum >= 28 &&
+            wLum <= 182 &&
+            dRG >= 11.5 &&
+            dRG <= 56 &&
+            dRB >= 20.5 &&
+            dRB <= 90 &&
+            wG - wB >= 4.5
+          ) {
+            innerSkin[gy * G + gx] = 1;
+          }
+        }
+      }
+      // Bitişik bileşenle gerçek parmak/el bloğu ara (>= 16 hücre ve ince kenar çizgisi değil!)
+      const vis = new Uint8Array(G * G);
+      const q = new Int32Array(G * G);
+      let realInnerHand = false;
+      for (let i = 0; i < G * G; i++) {
+        if (innerSkin[i] === 0 || vis[i] === 1) continue;
+        let head = 0;
+        let tail = 0;
+        q[tail++] = i;
+        vis[i] = 1;
+        let minX = G;
+        let maxX = 0;
+        let minY = G;
+        let maxY = 0;
+        let touchesEdge = false;
+        while (head < tail) {
+          const cur = q[head++]!;
+          const cx = cur % G;
+          const cy = (cur - cx) / G;
+          if (cx < minX) minX = cx;
+          if (cx > maxX) maxX = cx;
+          if (cy < minY) minY = cy;
+          if (cy > maxY) maxY = cy;
+          if (cx <= 1 || cx >= G - 2 || cy <= 1 || cy >= G - 2) touchesEdge = true;
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = cy + dy;
+            if (ny < 0 || ny >= G) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+              if (dx === 0 && dy === 0) continue;
+              const nx = cx + dx;
+              if (nx < 0 || nx >= G) continue;
+              const ni = ny * G + nx;
+              if (innerSkin[ni] === 1 && vis[ni] === 0) {
+                vis[ni] = 1;
+                q[tail++] = ni;
+              }
+            }
+          }
+        }
+        const sw = maxX - minX + 1;
+        const sh = maxY - minY + 1;
+        const isThinRim = Math.min(sw, sh) <= 2 && Math.max(sw, sh) >= 10;
+        if (touchesEdge && !isThinRim && tail >= 16 && sw >= 3 && sh >= 3) {
+          realInnerHand = true;
+          break;
+        }
+      }
+      if (!realInnerHand) {
+        handPenalty = 1.0;
+      }
+    }
+
+    // Parlak ceviz/ahşap masada tavan lambası yansıması üst kadraj kenarında (`y=0`) parlak
+    // şerit oluşturup `maxEdgeSpan >= 0.24` yüzünden `containmentWeight=0.25` (%75 ceza!)
+    // verebilir; kırpılmış kağıt 4 kenardan da içerideyse bu sahte kesilme cezasını geri al!
+    if (isWarmWoodDesk && !isSeverelyClipped) {
+      const minX = Math.min(tl.x, tr.x, br.x, bl.x);
+      const maxX = Math.max(tl.x, tr.x, br.x, bl.x);
+      const minY = Math.min(tl.y, tr.y, br.y, bl.y);
+      const maxY = Math.max(tl.y, tr.y, br.y, bl.y);
+      if (minX > 0.015 && maxX < 0.985 && minY > 0.015 && maxY < 0.985) {
+        const wTopPx = Math.hypot((tr.x - tl.x) * width, (tr.y - tl.y) * height);
+        const wBotPx = Math.hypot((br.x - bl.x) * width, (br.y - bl.y) * height);
+        const hLeftPx = Math.hypot((bl.x - tl.x) * width, (bl.y - tl.y) * height);
+        const hRightPx = Math.hypot((br.x - tr.x) * width, (br.y - tr.y) * height);
+        const rectSym = Math.min(
+          Math.min(wTopPx, wBotPx) / Math.max(1, Math.max(wTopPx, wBotPx)),
+          Math.min(hLeftPx, hRightPx) / Math.max(1, Math.max(hLeftPx, hRightPx))
+        );
+        containmentWeight = Math.max(
+          containmentWeight,
+          rectSym >= 0.88 ? 0.96 : Math.max(0.58, Math.pow(rectSym, 4))
+        );
+      }
+    }
+  }
+
+  return {
+    ...base,
+    handPenalty,
+    containmentWeight,
+    isSeverelyClipped,
+    hasInteriorHand,
+  };
+}
+
+/**
+ * Yalnızca "Galeriden Video Seç" boru hattı için kağıt-dışı parlak zemin reddedicisi:
+ * Siyah timsah derisi masa veya dokuma kumaş üzerindeki tavan lambası yansıması
+ * `geometric-fallback` üzerinden geçerse (ör. üst ve alt şeritlerin ikisinde de >= %22 koyu zemin
+ * ve beyaz kağıt gövdesi eksikse) bu sahte kareyi yakalayıp reddeder.
+ */
+export function isGalleryWarpedNonPaperSurface(
+  rgba: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number
+): boolean {
+  if (width < 64 || height < 64) return false;
+  const stepX = Math.max(2, Math.floor(width / 180));
+  const stepY = Math.max(2, Math.floor(height / 240));
+  const stripH = Math.max(6, Math.floor(height * 0.045));
+
+  const borderDarkRatio = (y0: number, y1: number): number => {
+    let dk = 0;
+    let tot = 0;
+    for (let y = y0; y < y1; y += Math.max(1, stepY >> 1)) {
+      const row = y * width;
+      for (let x = 0; x < width; x += stepX) {
+        const si = (row + x) * 4;
+        const lum = (77 * rgba[si]! + 150 * rgba[si + 1]! + 29 * rgba[si + 2]!) >> 8;
+        if (lum < 120) dk++;
+        tot++;
+      }
+    }
+    return tot > 0 ? dk / tot : 0;
+  };
+
+  const topDark = borderDarkRatio(0, stripH);
+  const botDark = borderDarkRatio(height - stripH, height);
+
+  let bodyDark = 0;
+  let bodyWhite = 0;
+  let bodyTot = 0;
+  const x0 = Math.floor(width * 0.12);
+  const x1 = Math.ceil(width * 0.88);
+  const y0 = Math.floor(height * 0.12);
+  const y1 = Math.ceil(height * 0.88);
+  for (let y = y0; y < y1; y += stepY) {
+    const row = y * width;
+    for (let x = x0; x < x1; x += stepX) {
+      const si = (row + x) * 4;
+      const r = rgba[si]!;
+      const g = rgba[si + 1]!;
+      const b = rgba[si + 2]!;
+      const lum = (77 * r + 150 * g + 29 * b) >> 8;
+      const ch = Math.max(r, g, b) - Math.min(r, g, b);
+      bodyTot++;
+      if (lum < 118) bodyDark++;
+      if (lum >= 150 && ch <= 44) bodyWhite++;
+    }
+  }
+  const darkFrac = bodyTot > 0 ? bodyDark / bodyTot : 0;
+  const whiteFrac = bodyTot > 0 ? bodyWhite / bodyTot : 1;
+
+  if (topDark >= 0.22 && botDark >= 0.22 && whiteFrac < 0.55) {
+    return true;
+  }
+  if (darkFrac >= 0.26 && whiteFrac < 0.42) {
+    return true;
+  }
+  return false;
 }
 
 function isEdgeClippedHalfSheet(

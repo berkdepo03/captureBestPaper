@@ -40,8 +40,10 @@ import {
   detectGalleryPreviewCorners,
   detectLiveInteriorHandObstruction,
   evaluateFrameSuitability,
+  evaluateGalleryFrameSuitability,
   evaluateLiveFramingGuidance,
   expandQuadOutward,
+  isGalleryWarpedNonPaperSurface,
   isSamePhysicalSheetAligned,
   isSamePhysicalSheetPatch160,
   MotionStateMachine,
@@ -50,7 +52,7 @@ import {
   VISION_PIPELINE_REVISION,
 } from './visionPipeline';
 
-export const SCANNER_ENGINE_REVISION = `${WORKER_PIPELINE_REVISION}|${VISION_PIPELINE_REVISION}|det-v17-gallery-glare-mobile`;
+export const SCANNER_ENGINE_REVISION = `${WORKER_PIPELINE_REVISION}|${VISION_PIPELINE_REVISION}|det-v18-gallery-sharp-hand-nodrift`;
 
 export interface VideoScanProgress {
   currentTimeSec: number;
@@ -125,6 +127,7 @@ export class VideoPageExtractorEngine {
   private mediaStream: MediaStream | null = null;
   private liveLoopRafId: number | null = null;
   private liveRunning = false;
+  private isVideoScanActive = false;
   private workerBusy = false;
   private abortRequested = false;
   private initPromise: Promise<void> | null = null;
@@ -1390,6 +1393,7 @@ export class VideoPageExtractorEngine {
     previewVideoEl?: HTMLVideoElement | null
   ): Promise<ExtractedPageItem[]> {
     this.stopLiveCamera();
+    this.isVideoScanActive = true;
     this.abortRequested = false;
     this.stateMachine.reset();
     this.videoTelemetryOverride = null;
@@ -1632,6 +1636,7 @@ export class VideoPageExtractorEngine {
       let lastCoarseContrastDelta = 24;
       let activeWcRotationDeg: 0 | 90 | 180 | 270 = 0;
       let usingVariableRvfc = false;
+      let totalDecodedVideoFrames = 0;
       let lastProgressEmitPct = -1;
       let lastProgressEmitPages = -1;
       let lastProgressEmitState = '';
@@ -1677,18 +1682,12 @@ export class VideoPageExtractorEngine {
           hasBackupFrameOnGpu = false;
           return;
         }
-        // Tüm platosu boyunca 5450 netliğine ulaşamayan seyrek/yumuşak 4K kağıdı için
-        // kaydedilen yumuşak-odak yedeğini birincil aday olarak terfi ettir
-        const useSoftFallbackAsPrimary =
-          !pl.bestCandidate &&
-          Boolean(pl.backupCandidate && backupWinningCtx && hasBackupFrameOnGpu) &&
-          pl.stillFrameCount >= 5 &&
-          pl.lastStillSec - pl.startSec >= 0.45;
-        const primaryCand = useSoftFallbackAsPrimary ? pl.backupCandidate : pl.bestCandidate;
+        const primaryCand = pl.bestCandidate;
 
         if (
           !primaryCand ||
-          (!useSoftFallbackAsPrimary && (!winningCtx || !hasWinningFrameOnGpu)) ||
+          !winningCtx ||
+          !hasWinningFrameOnGpu ||
           (isUltraHighResVideo && !sawEmptySinceLastPlateau && primaryCand.handPenalty < 0.65)
         ) {
           if (winningVideoFrame) {
@@ -1699,46 +1698,35 @@ export class VideoPageExtractorEngine {
           hasBackupFrameOnGpu = false;
           return;
         }
-        let imgData: ImageData;
-        if (useSoftFallbackAsPrimary && backupWinningCtx) {
-          if (winningVideoFrame) {
-            winningVideoFrame.close();
-            winningVideoFrame = null;
+        if (winningVideoFrame) {
+          if (stagingCtx) {
+            drawRotatedVideoFrame(
+              stagingCtx,
+              winningVideoFrame,
+              activeWcRotationDeg,
+              capW,
+              capH
+            );
+            winningCtx.drawImage(stagingCanvas, 0, 0);
+          } else {
+            drawRotatedVideoFrame(
+              winningCtx,
+              winningVideoFrame,
+              activeWcRotationDeg,
+              capW,
+              capH
+            );
           }
-          imgData = backupWinningCtx.getImageData(0, 0, capW, capH);
-          hasWinningFrameOnGpu = false;
-          hasBackupFrameOnGpu = false;
-        } else {
-          if (winningVideoFrame) {
-            if (stagingCtx) {
-              drawRotatedVideoFrame(
-                stagingCtx,
-                winningVideoFrame,
-                activeWcRotationDeg,
-                capW,
-                capH
-              );
-              winningCtx!.drawImage(stagingCanvas, 0, 0);
-            } else {
-              drawRotatedVideoFrame(
-                winningCtx!,
-                winningVideoFrame,
-                activeWcRotationDeg,
-                capW,
-                capH
-              );
-            }
-            winningVideoFrame.close();
-            winningVideoFrame = null;
-          }
-          imgData = winningCtx!.getImageData(0, 0, capW, capH);
-          hasWinningFrameOnGpu = false;
+          winningVideoFrame.close();
+          winningVideoFrame = null;
         }
+        const imgData = winningCtx.getImageData(0, 0, capW, capH);
+        hasWinningFrameOnGpu = false;
 
         let backupPayload: QueuedPlateauExtraction['backup'] = null;
         if (
-          !useSoftFallbackAsPrimary &&
           pl.backupCandidate &&
+          pl.backupCandidate.handPenalty >= 0.85 &&
           backupWinningCtx &&
           hasBackupFrameOnGpu &&
           Math.abs(pl.backupCandidate.sourceTimestampSec - primaryCand.sourceTimestampSec) >= 0.4
@@ -1800,11 +1788,12 @@ export class VideoPageExtractorEngine {
             forceManualCapture: false,
             sawEmptySceneTransition: sawEmptySinceLastSavedPage,
             qualityScore: item.candidate.qualityScore,
+            isGalleryVideo: true,
           }
         );
 
         // Birincil kare mükerrer olduğu için değil, yapay zeka belge doğrulamasından geçemediği için
-        // reddedildiyse aynı durağan platonun yedek karesiyle tek seferlik kurtarma dene!
+        // reddedildiyse aynı durağan platonun elsiz ve net yedek karesiyle tek seferlik kurtarma dene!
         if (
           !outcome &&
           !this.abortRequested &&
@@ -1826,6 +1815,7 @@ export class VideoPageExtractorEngine {
               forceManualCapture: false,
               sawEmptySceneTransition: sawEmptySinceLastSavedPage,
               qualityScore: item.backup.candidate.qualityScore,
+              isGalleryVideo: true,
             }
           );
         }
@@ -1856,14 +1846,6 @@ export class VideoPageExtractorEngine {
         activeVf?: VideoFrame | null,
         rotDeg: 0 | 90 | 180 | 270 = 0
       ): void => {
-        let stagingFrozenForFrame = false;
-        const ensureStagingFrozen = (): void => {
-          if (!activeVf && isUltraHighResVideo && !stagingFrozenForFrame && stagingCtx) {
-            stagingCtx.drawImage(video, 0, 0, capW, capH);
-            stagingFrozenForFrame = true;
-          }
-        };
-
         let sample: {
           rgba: Uint8ClampedArray;
           gray: Uint8Array;
@@ -1872,12 +1854,17 @@ export class VideoPageExtractorEngine {
         } | null;
         if (activeVf) {
           sample = this.sampleAnalysisFrameFromVideoFrame(activeVf, rotDeg, vw, vh);
+        } else if (isUltraHighResVideo && stagingCtx) {
+          // SIFIR KARE KAYMASI (0.00 ms Frame Drift):
+          // Canlı oynayan <video> karesini ANALİZDEN ÖNCE GPU->GPU blit (<1ms) ile `stagingCanvas`'a dondur;
+          // ardından iki aşamalı GPU->CPU küçültme (0.5 MB) ile aynı dondurulmuş kareden puanla ve yakala!
+          stagingCtx.drawImage(video, 0, 0, capW, capH);
+          sample = this.sampleAnalysisFrame(stagingCanvas, capW, capH);
         } else {
-          // İki aşamalı GPU->CPU (270x480 = 0.5 MB): Her karede 33 MB'lık 4K kopyalama yapmadan
-          // yalnızca durağan kazanan aday karelerde `ensureStagingFrozen()` ile 4K kareyi dondur!
           sample = this.sampleAnalysisFrame(video, vw, vh);
         }
         if (!sample) return;
+        totalDecodedVideoFrames++;
         lastCoarseWasCleanStill = false;
         lastCoarseHoldNewSheet = false;
 
@@ -1938,7 +1925,7 @@ export class VideoPageExtractorEngine {
             );
             const focusMetric = initFocus > 0 ? initFocus : sharpness;
             const suit = geoPreview.hasDocument
-              ? evaluateFrameSuitability(
+              ? evaluateGalleryFrameSuitability(
                   sample.rgba,
                   sample.width,
                   sample.height,
@@ -1949,7 +1936,6 @@ export class VideoPageExtractorEngine {
               : null;
 
             if (!suit || (suit.hasPaperBody && !suit.isSeverelyClipped)) {
-              ensureStagingFrozen();
               const spatialRank =
                 isUltraHighResVideo && geoPreview.hasDocument
                   ? measureSpatialProbeFocus(geoPreview.cornersNormalized, activeVf, rotDeg)
@@ -1958,7 +1944,7 @@ export class VideoPageExtractorEngine {
               const handPen = suit ? suit.handPenalty : 0.75;
               const contW = suit ? suit.containmentWeight : 0.85;
               const areaW = suit ? suit.areaWeight : 0.9;
-              const initScore = focusRankMetric * 0.78 * handPen * contW * areaW;
+              const initScore = focusRankMetric * 0.72 * handPen * contW * areaW;
               plateau = {
                 startSec: actualTime,
                 lastStillSec: actualTime,
@@ -2077,7 +2063,7 @@ export class VideoPageExtractorEngine {
 
             const suit =
               hasPlausibleSheet && geoPreview.hasDocument
-                ? evaluateFrameSuitability(
+                ? evaluateGalleryFrameSuitability(
                     sample.rgba,
                     sample.width,
                     sample.height,
@@ -2098,10 +2084,8 @@ export class VideoPageExtractorEngine {
                 : undefined;
 
             // Yığından Çekme (Kağıt Destesinden Üstteki Kağıdı Kaydırma) Kontrolü:
-            // İster beyaz yığın, ister siyah timsah masa (v5_new1080), ister çiçekli örtü (v6_new4k) veya krem masa (v2_12sayfa)
-            // üzerinde kağıt destesi dursun: önceki aday zaten elsiz/temizken ara hareket yaşanmış ve ardından yeniden durağanlaşan
-            // elsiz sahnede FARKLI bir mürekkep dizilimi 3 ardışık kare boyunca doğrulanmışsa üstteki kağıdın çekilip alttaki
-            // yeni öğrenci kağıdının ortaya çıktığını anlayıp platoyu temizce ayırırız!
+            // Sabit tek kağıdın odaklanırken kutu titremesiyle iki platoya bölünmesini önlemek için
+            // yalnızca gerçek anlamlı sahne değişiminde (veya Yığından Çekme modunda) bölünmeye izin ver!
             let holdCandidateUpdateForTentativeNewSheet = false;
             if (
               isPlateauMature(plateau) &&
@@ -2111,22 +2095,28 @@ export class VideoPageExtractorEngine {
               plateau.bestCandidate.quadInkMap48 &&
               currQuadInk48 &&
               sharpness >= cfg.minCandidateSharpness &&
-              (!suit || (suit.hasPaperBody && !suit.isSeverelyClipped && suit.handPenalty >= 0.85))
+              (!suit ||
+                (suit.hasPaperBody &&
+                  !suit.isSeverelyClipped &&
+                  !suit.hasInteriorHand &&
+                  suit.handPenalty >= 0.85))
             ) {
               const coarseDeltaBest = computeCoarseMotionMetrics(
                 currCoarse,
                 plateau.bestCandidate.sampleCoarse
               );
-              // Sabit beyaz/krem çarşaf üzerinde (<=1080p düşük kontrast) kamera ve kağıt yerinden
-              // hiç oynamamışken yalnızca geometrik kutu titremesiyle sahte yığın bölünmesini (v4 5/4) engelle
-              const isVirtuallyUnmovedScene =
-                !isUltraHighResVideo &&
-                (geoPreview.contrastDelta ?? 24) < 16 &&
-                actualTime - plateau.bestCandidate.sourceTimestampSec < 1.2 &&
-                coarseDeltaBest.coarseMeanDiff < 2.2 &&
-                coarseDeltaBest.coarseCoreActiveRatio < 0.015;
+              // Aynı kağıtta yalnızca odaklama / geometrik kutu titremesiyle sahte yığın bölünmesini engelle
+              const isStaticRefocusJitter =
+                actualTime - plateau.bestCandidate.sourceTimestampSec < 1.6 &&
+                coarseDeltaBest.coarseMeanDiff < 2.3 &&
+                coarseDeltaBest.coarseCoreActiveRatio < 0.018;
+              const allowStackPullSplit =
+                this.settings.scanMode === 'auto' ||
+                coarseDeltaBest.coarseMeanDiff >= 3.2 ||
+                coarseDeltaBest.coarseCoreActiveRatio >= 0.045;
               const sameOnStack =
-                isVirtuallyUnmovedScene ||
+                isStaticRefocusJitter ||
+                !allowStackPullSplit ||
                 isSamePhysicalSheetAligned(
                   currQuadInk48,
                   plateau.bestCandidate.quadInkMap48,
@@ -2174,40 +2164,32 @@ export class VideoPageExtractorEngine {
                 sample.height
               );
               const focusMetric = hiFocus > 0 ? hiFocus : sharpness;
-              // 4K'da hareket/odak bulanık ilk karelerin (ör. 4771) net kareyi (8937) ezmesini önlemek için
-              // birincil eşiği 5450'de tut; yalnızca tüm platosu boyunca 5450'ye çıkamayan seyrek/yumuşak 4K
-              // kağıtlarında (2400..5450) yedek kare kaydedilerek kağıt kaybı önlenir!
               const minAllowedFocus = isUltraHighResVideo ? 5450 : 880;
-              const isSoft4kFallback =
-                isUltraHighResVideo &&
-                hiFocus >= 2400 &&
-                hiFocus < minAllowedFocus &&
-                !plateau.bestCandidate &&
-                plateau.stillFrameCount >= 4;
               if (hiFocus === 0 || hiFocus >= minAllowedFocus) {
                 const handPen = suit ? suit.handPenalty : 0.75;
                 const contW = suit ? suit.containmentWeight : 0.85;
                 const areaW = suit ? suit.areaWeight : 0.9;
+                const hasIntHand = suit ? suit.hasInteriorHand : false;
 
-                if (geoPreview.hasDocument && handPen >= 0.9) {
+                if (geoPreview.hasDocument && handPen >= 0.9 && !hasIntHand) {
                   lastCoarseQuad = geoPreview.cornersNormalized;
                   lastCoarseContrastDelta = geoPreview.contrastDelta ?? 24;
                   lastCoarseWasCleanStill = true;
                 }
 
-                // Hız optimizasyonu: Mevcut temiz kazananın %85'inden daha düşük genel netlikli kaba karelerde
-                // pahalı 4K GPU şerit geri-okumasını atla (ölçek karıştırmadan deterministik olarak yalnızca tepe adaylarını ölç!)
+                // Hız optimizasyonu: Mevcut temiz kazananın %78'inden daha düşük genel netlikli kaba karelerde
+                // pahalı 4K GPU şerit geri-okumasını atla (gerçek 1:1 keskinlik tepelerini asla kaçırma!)
                 const skipRedundant4kStripRead =
                   isUltraHighResVideo &&
                   Boolean(
                     plateau.bestCandidate &&
                       plateau.bestCandidate.handPenalty >= 0.92 &&
                       handPen >= 0.92 &&
-                      hiFocus < plateau.bestCandidate.sharpnessScore * 0.85
+                      !hasIntHand &&
+                      hiFocus < plateau.bestCandidate.sharpnessScore * 0.78
                   );
 
                 if (!skipRedundant4kStripRead) {
-                  ensureStagingFrozen();
                   const spatialRank =
                     isUltraHighResVideo && geoPreview.hasDocument
                       ? measureSpatialProbeFocus(geoPreview.cornersNormalized, activeVf, rotDeg)
@@ -2218,16 +2200,17 @@ export class VideoPageExtractorEngine {
                     plateau.stillFrameCount >= 4
                       ? 1.0
                       : plateau.stillFrameCount === 3
-                        ? 0.95
-                        : 0.8;
-                  // 4K elde çekimde mikro-titreşim ölü bandı (<= 1.05): Gerçekten net/keskin 4K karelerinin
-                  // bulanık karelere göre daha büyük kaba fark üretip haksız yere cezalandırılmasını engeller;
-                  // <=1080p videolarda ise doğrulanmış tam durağanlık ağırlığını birebir korur!
+                        ? 0.96
+                        : plateau.stillFrameCount === 2
+                          ? 0.88
+                          : 0.72;
+                  // 4K'da gerçek 1:1 optik şerit keskinliği (spatialRank) zaten hareket bulanıklığını doğrudan düşürdüğü için
+                  // elde çekimdeki mikro-kaymaları ağır cezalandırıp daha bulanık karelere düşmeyi engelle!
                   const stillnessWeight = isUltraHighResVideo
                     ? 1 /
                       (1 +
-                        0.35 * Math.max(0, coarseStep.coarseMeanDiff - 1.05) +
-                        10.0 * Math.max(0, coarseStep.coarseCoreActiveRatio - 0.008))
+                        0.08 * Math.max(0, coarseStep.coarseMeanDiff - 1.8) +
+                        4.0 * Math.max(0, coarseStep.coarseCoreActiveRatio - 0.012))
                     : 1 /
                       (1 +
                         0.45 * coarseStep.coarseMeanDiff +
@@ -2260,34 +2243,17 @@ export class VideoPageExtractorEngine {
                   } else if (
                     plateau.bestCandidate &&
                     plateau.stillFrameCount >= 4 &&
+                    handPen >= 0.85 &&
+                    !hasIntHand &&
                     Math.abs(actualTime - plateau.bestCandidate.sourceTimestampSec) >= 0.45
                   ) {
-                    const backupScore = focusRankMetric * settlingWeight * stillnessWeight;
+                    const backupScore = qualityScore;
                     if (backupScore > plateau.backupQualityScore) {
                       plateau.backupQualityScore = backupScore;
                       plateau.backupCandidate = candMeta;
                       snapshotBackupFrame(activeVf, rotDeg);
                     }
                   }
-                }
-              } else if (isSoft4kFallback) {
-                const handPen = suit ? suit.handPenalty : 0.75;
-                const contW = suit ? suit.containmentWeight : 0.85;
-                const areaW = suit ? suit.areaWeight : 0.9;
-                const softScore = focusMetric * handPen * contW * areaW;
-                if (softScore > plateau.backupQualityScore) {
-                  ensureStagingFrozen();
-                  plateau.backupQualityScore = softScore;
-                  plateau.backupCandidate = {
-                    sharpnessScore: Math.round(focusMetric * 10) / 10,
-                    qualityScore: softScore,
-                    handPenalty: handPen,
-                    contrastDelta: geoPreview.contrastDelta ?? 24,
-                    sourceTimestampSec: actualTime,
-                    sampleCoarse: currCoarse.slice(),
-                    quadInkMap48: currQuadInk48,
-                  };
-                  snapshotBackupFrame(activeVf, rotDeg);
                 }
               }
             }
@@ -2368,9 +2334,9 @@ export class VideoPageExtractorEngine {
         );
         const microStep = computeCoarseMotionMetrics(microCoarse, prevCoarse);
         if (
-          microStep.coarseMeanDiff > 1.85 ||
-          microStep.coarseActiveRatio > 0.028 ||
-          microStep.coarseCoreActiveRatio > 0.015
+          microStep.coarseMeanDiff > 2.55 ||
+          microStep.coarseActiveRatio > 0.036 ||
+          microStep.coarseCoreActiveRatio > 0.02
         ) {
           return;
         }
@@ -2380,17 +2346,17 @@ export class VideoPageExtractorEngine {
           microSample.height
         );
         if (hiFocus < 5450) return;
-        // Hızlı ön eleme: Mevcut temiz kazananın %90'ından düşük genel netlikteki ara karelerde
-        // pahalı 720x450 GPU şerit okumasını atla (~6x hızlanma, sıfır keskinlik kaybı!)
+        // Hızlı ön eleme: Mevcut temiz kazananın %82'sinden düşük genel netlikteki ara karelerde
+        // pahalı 720x450 GPU şerit okumasını atla (gerçek 1:1 tepe keskinliğini kaçırmadan hızlandır)
         if (
           plateau.bestCandidate &&
           plateau.bestCandidate.handPenalty >= 0.92 &&
-          hiFocus < plateau.bestCandidate.sharpnessScore * 0.9
+          hiFocus < plateau.bestCandidate.sharpnessScore * 0.82
         ) {
           return;
         }
 
-        const microSuit = evaluateFrameSuitability(
+        const microSuit = evaluateGalleryFrameSuitability(
           microSample.rgba,
           microSample.width,
           microSample.height,
@@ -2398,7 +2364,12 @@ export class VideoPageExtractorEngine {
           lastCoarseContrastDelta,
           true
         );
-        if (!microSuit.hasPaperBody || microSuit.isSeverelyClipped || microSuit.handPenalty < 0.92) {
+        if (
+          !microSuit.hasPaperBody ||
+          microSuit.isSeverelyClipped ||
+          microSuit.hasInteriorHand ||
+          microSuit.handPenalty < 0.92
+        ) {
           return;
         }
 
@@ -2409,13 +2380,15 @@ export class VideoPageExtractorEngine {
           plateau.stillFrameCount >= 4
             ? 1.0
             : plateau.stillFrameCount === 3
-              ? 0.95
-              : 0.8;
+              ? 0.96
+              : plateau.stillFrameCount === 2
+                ? 0.88
+                : 0.72;
         const stillnessWeight =
           1 /
           (1 +
-            0.35 * Math.max(0, microStep.coarseMeanDiff - 1.05) +
-            10.0 * Math.max(0, microStep.coarseCoreActiveRatio - 0.008));
+            0.08 * Math.max(0, microStep.coarseMeanDiff - 1.8) +
+            4.0 * Math.max(0, microStep.coarseCoreActiveRatio - 0.012));
         const qualityScore =
           spatialRank *
           settlingWeight *
@@ -2515,13 +2488,16 @@ export class VideoPageExtractorEngine {
             }
             await wcExtractionChain;
           } else {
-            // Yedek <video> yoluna temiz başlangıç için yarım kalan durumu sıfırla
+            // Yedek <video> yoluna geçerken WebCodecs yarıda kesildiyse (lastDecodedMediaTime > 0.5)
+            // videoyu 0.0s'den yeniden tarayıp mükerrer sayfa üretme; kaldığı saniyeden devam et!
             await wcExtractionChain;
             clearWinningVideoFrame();
             hasWinningFrameOnGpu = false;
             prevCoarse = null;
             prevPrevCoarse = null;
-            lastDecodedMediaTime = -1;
+            if (lastDecodedMediaTime <= 0.5) {
+              lastDecodedMediaTime = -1;
+            }
             plateau = null;
             sawEmptySinceLastPlateau = this.pages.length === 0;
             globalEmptyStreak = 0;
@@ -2539,20 +2515,24 @@ export class VideoPageExtractorEngine {
 
       if (canUseFastSequential) {
         usingVariableRvfc = true;
-        // Kayıt başladığı anda (0.0s .. 1.0s) masada hazır duran ilk kağıdı (ör. Kenan SÜNBÜL)
-        // 4K video oynatıcı ısınırken kaçırmamak için ilk saniyeyi deterministik adımlarla örnekle:
-        const warmupTimes = [0.04, 0.22, 0.4, 0.58, 0.76, 0.94].filter(
-          (ts) => ts < duration - 0.05
-        );
-        for (const ts of warmupTimes) {
-          if (this.abortRequested) break;
-          const ok = await seekVideoToTime(video, ts);
-          if (ok && !this.abortRequested) {
-            lastDecodedMediaTime = video.currentTime;
-            scanPositionSec = lastDecodedMediaTime;
-            processSampledVideoFrame(lastDecodedMediaTime);
-            if (livePendingExtractions.length > 0) {
-              await drainLiveExtractions(lastDecodedMediaTime);
+        if (lastDecodedMediaTime > 0.5) {
+          await seekVideoToTime(video, Math.min(duration - 0.05, lastDecodedMediaTime));
+        } else {
+          // Kayıt başladığı anda (0.0s .. 1.0s) masada hazır duran ilk kağıdı (ör. Kenan SÜNBÜL)
+          // 4K video oynatıcı ısınırken kaçırmamak için ilk saniyeyi deterministik adımlarla örnekle:
+          const warmupTimes = [0.04, 0.22, 0.4, 0.58, 0.76, 0.94].filter(
+            (ts) => ts < duration - 0.05
+          );
+          for (const ts of warmupTimes) {
+            if (this.abortRequested) break;
+            const ok = await seekVideoToTime(video, ts);
+            if (ok && !this.abortRequested) {
+              lastDecodedMediaTime = video.currentTime;
+              scanPositionSec = lastDecodedMediaTime;
+              processSampledVideoFrame(lastDecodedMediaTime);
+              if (livePendingExtractions.length > 0) {
+                await drainLiveExtractions(lastDecodedMediaTime);
+              }
             }
           }
         }
@@ -2757,6 +2737,13 @@ export class VideoPageExtractorEngine {
 
       this.videoTelemetryOverride = null;
       this.emitTelemetry();
+
+      if (!this.abortRequested && totalDecodedVideoFrames === 0) {
+        throw new Error(
+          'Video kareleri tarayıcıda çözülemedi (HEVC/H.265 donanım çözücüsü bu cihazda desteklenmiyor olabilir). Lütfen Chrome/Edge donanım hızlandırmasını açın veya videoyu MP4 (H.264) biçiminde kaydedin.'
+        );
+      }
+
       this.callbacks.onVideoProgress?.({
         currentTimeSec: duration,
         durationSec: duration,
@@ -2766,6 +2753,7 @@ export class VideoPageExtractorEngine {
 
       return [...this.pages];
     } finally {
+      this.isVideoScanActive = false;
       this.videoTelemetryOverride = null;
       video.pause();
       video.removeAttribute('src');
@@ -3095,6 +3083,9 @@ export class VideoPageExtractorEngine {
    * "Kaldığımız yerden devam": OPFS/IndexedDB oturum manifestinden önceki çekilen sayfaları geri yükler.
    */
   public async restoreSavedSession(): Promise<number> {
+    if (this.isVideoScanActive || this.pages.length > 0) {
+      return 0;
+    }
     try {
       const raw = await this.storage.loadSessionManifest();
       if (!raw) return 0;
@@ -3212,6 +3203,7 @@ export class VideoPageExtractorEngine {
       maxOutputLongEdge?: number;
       liveHintCorners?: PageQuad;
       preEncodedOrigBlobPromise?: Promise<Blob>;
+      isGalleryVideo?: boolean;
     }
   ): Promise<boolean> {
     const origBlobPromise =
@@ -3261,12 +3253,27 @@ export class VideoPageExtractorEngine {
     const detectorFidelity = res.detectorUsed === 'onnx-yolo-obb' ? 0.62 : 1.0;
     const effectiveCaptureQuality = opts.qualityScore * detectorFidelity;
     const warpedRgba = new Uint8ClampedArray(res.warpedRgbaBuffer);
+
+    // Yalnızca "Galeriden Video Seç" boru hattı için: Yapay zeka (YOLO/DocAligner) belge bulamayıp
+    // geometrik yedeğe düştüğünde siyah/parlak masa yansıması (ör. timsah desenli masa) kağıt
+    // sanılmışsa üst/alt koyu şerit ve gövde beyazlığı kontrolüyle reddet!
+    if (
+      opts.isGalleryVideo &&
+      !opts.forceManualCapture &&
+      res.detectorUsed === 'geometric-fallback' &&
+      isGalleryWarpedNonPaperSurface(warpedRgba, res.warpedWidth, res.warpedHeight)
+    ) {
+      this.emitTelemetry();
+      return false;
+    }
+
     const currInkMap160 = !res.isBlankPage
       ? buildInkMap160x224(warpedRgba, res.warpedWidth, res.warpedHeight)
       : undefined;
 
     if (!opts.forceManualCapture && this.pages.length > 0) {
-      const minCheckIdx = Math.max(0, this.pages.length - 5);
+      const lookbackDepth = opts.isGalleryVideo ? 24 : 5;
+      const minCheckIdx = Math.max(0, this.pages.length - lookbackDepth);
       for (let k = this.pages.length - 1; k >= minCheckIdx; k--) {
         const existingPage = this.pages[k]!;
         const isImmediatePrev = k === this.pages.length - 1;
@@ -3587,9 +3594,13 @@ export class VideoPageExtractorEngine {
       this.focusCanvas.height = ah;
     }
 
-    // İki aşamalı GPU->CPU küçültme: Canlı <video> dokusunu GPU üzerinde önce küçük tuvale çizerek
-    // yüksek çözünürlüklü tam kare CPU geri-okuma darboğazını ortadan kaldırır!
-    if (sourceEl instanceof HTMLVideoElement) {
+    // İki aşamalı GPU->CPU küçültme: Canlı <video> dokusunu veya 4K dondurulmuş `stagingCanvas`
+    // tuvalini GPU üzerinde önce küçük tuvale çizerek tam kare 33 MB CPU geri-okuma darboğazını
+    // ortadan kaldırır (sıfır kare kayması + ~60x düşük bellek okuma)!
+    if (
+      sourceEl instanceof HTMLVideoElement ||
+      Math.max(vw, vh) > maxAnalysisEdge * 1.5
+    ) {
       if (!this.gpuFocusCanvas) {
         this.gpuFocusCanvas = document.createElement('canvas');
         this.gpuFocusCtx = this.gpuFocusCanvas.getContext('2d', { alpha: false });
