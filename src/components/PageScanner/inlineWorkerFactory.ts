@@ -22,7 +22,7 @@ import {
   warpPerspectiveRgba,
 } from './visionPipeline';
 
-export const WORKER_PIPELINE_REVISION = '2026.12.06-v38-exact-cascade-restore';
+export const WORKER_PIPELINE_REVISION = '2026.12.06-v39-glare-aware-edge-lock';
 
 export interface WorkerInitStatus {
   executionProvider: 'webgpu' | 'wasm-mt' | 'wasm-st' | 'geometric-only';
@@ -181,7 +181,7 @@ function expandQuadOutwardSafe(rgba, width, height, quad, ratio) {
   const paperRG = (pRSum - pGSum) / pCnt;
   const paperRB = (pRSum - pBSum) / pCnt;
   const paperLum = pLumSum / pCnt;
-  const minPaperLum = Math.max(72, paperLum * 0.42);
+  const minPaperLum = Math.max(88, paperLum * 0.72);
 
   const out = [];
   for (let i = 0; i < 4; i++) {
@@ -201,7 +201,7 @@ function expandQuadOutwardSafe(rgba, width, height, quad, ratio) {
       const dRG = Math.abs((r - g) - paperRG);
       const dRB = Math.abs((r - b) - paperRB);
       const ch = Math.max(r, g, b) - Math.min(r, g, b);
-      if (lum >= minPaperLum && dRG <= 22 && dRB <= 28 && ch <= 58) {
+      if (lum >= minPaperLum && dRG <= 18 && dRB <= 24 && ch <= 54) {
         bestF = f;
       } else {
         break;
@@ -2019,12 +2019,22 @@ function refineQuadEdgesAgainstBackground(rgba, width, height, quad) {
       localPaperLum = Math.max(78, innerVals[Math.floor(innerVals.length * 0.72)]);
     }
 
-    // 2) Bu ışının kendi dış zemin parlaklığı (dıştan ilk karanlık örneklerin %30 yüzdeliği)
+    // 2) Bu ışının kendi dış zemin parlaklığı + tavan ışığı yansıması (specular glare) koruması:
+    //    Parlak ahşap/koyu masalarda tavan ışığı yansıması (lum 94..145) koyu gölge zeminden (lum ~25) çok daha
+    //    parlak olur; kağıt iç parlaklığından en az 30 birim koyu dış piksellerin p85 yüzdeliği yansımayı yakalar!
     const outerVals = [];
-    for (let st = 0; st < outerEndIdx && outerVals.length < 22; st++) {
+    const glareVals = [];
+    const outerDarkCap = localPaperLum * 0.60;
+    const outerGlareCap = Math.min(localPaperLum - 30, localPaperLum * 0.80);
+    for (let st = 0; st < outerEndIdx; st++) {
       const lv = rayLum[st];
-      if (lv >= 0 && lv < localPaperLum * 0.60) {
-        outerVals.push(lv);
+      if (lv >= 0) {
+        if (lv < outerDarkCap && outerVals.length < 24) {
+          outerVals.push(lv);
+        }
+        if (lv <= outerGlareCap) {
+          glareVals.push(lv);
+        }
       }
     }
     let rayBg = Math.min(globalExtBgLum, localPaperLum * 0.42);
@@ -2032,11 +2042,21 @@ function refineQuadEdgesAgainstBackground(rgba, width, height, quad) {
       outerVals.sort(function(a, b) { return a - b; });
       rayBg = outerVals[Math.floor(outerVals.length * 0.30)];
     }
+    let glareBg = rayBg;
+    if (glareVals.length >= 5) {
+      glareVals.sort(function(a, b) { return a - b; });
+      glareBg = Math.max(rayBg, glareVals[Math.floor(glareVals.length * 0.85)]);
+    }
 
-    // 3) Işığa duyarlı yerel eşik: Gölgeli sol/alt kenarları (lum 68..90) tam dış sınırından yakalar!
+    // 3) Işığa ve tavan yansımasına duyarlı yerel eşik:
+    //    - Yansımalı parlak masada eşiği yansımanın üstüne kaldırarak üst kenarın masaya taşmasını %100 önler.
+    //    - Mat siyah masada mevcut kanıtlanmış %34 eşiği koruyarak gölgeli sol/alt köşeleri kaybetmez!
+    const hasEdgeGlare = !isVividPatternCloth && glareBg > rayBg + 14;
+    const baseCut = rayBg + Math.max(25, (localPaperLum - rayBg) * 0.34);
+    const glareCut = glareBg + Math.max(20, (localPaperLum - glareBg) * 0.48);
     const rayCut = Math.min(
       localPaperLum - 18,
-      Math.max(52, rayBg + Math.max(25, (localPaperLum - rayBg) * 0.32))
+      Math.max(52, hasEdgeGlare ? Math.max(baseCut, glareCut) : baseCut)
     );
 
     const flags = new Uint8Array(maxSteps);
@@ -2376,9 +2396,25 @@ async function detectDocumentCascade(srcRgba, width, height) {
 
     const bArea = Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1);
     const geoQChk = geo.hasDocument && geo.cornersNormalized ? quadAreaAndConvexity(geo.cornersNormalized) : null;
+    let geoOvershootsYolo = false;
+    if (geo.hasDocument && geo.cornersNormalized && yoloRes.confidence >= 0.80) {
+      const gMinX = Math.min(geo.cornersNormalized[0].x, geo.cornersNormalized[1].x, geo.cornersNormalized[2].x, geo.cornersNormalized[3].x);
+      const gMaxX = Math.max(geo.cornersNormalized[0].x, geo.cornersNormalized[1].x, geo.cornersNormalized[2].x, geo.cornersNormalized[3].x);
+      const gMinY = Math.min(geo.cornersNormalized[0].y, geo.cornersNormalized[1].y, geo.cornersNormalized[2].y, geo.cornersNormalized[3].y);
+      const gMaxY = Math.max(geo.cornersNormalized[0].y, geo.cornersNormalized[1].y, geo.cornersNormalized[2].y, geo.cornersNormalized[3].y);
+      if (
+        gMinY < rawB.y1 - 0.055 ||
+        gMaxY > rawB.y2 + 0.055 ||
+        gMinX < rawB.x1 - 0.055 ||
+        gMaxX > rawB.x2 + 0.055
+      ) {
+        geoOvershootsYolo = true;
+      }
+    }
     if (
       geo.hasDocument &&
       geo.cornersNormalized &&
+      !geoOvershootsYolo &&
       ((!geo.isModeBFallback && quadBboxIoU(geo.cornersNormalized, b) >= 0.42) ||
         (geo.isModeBFallback && bArea >= 0.46 && geoQChk && geoQChk.area >= 0.22 && geoQChk.area <= bArea * 0.88))
     ) {
