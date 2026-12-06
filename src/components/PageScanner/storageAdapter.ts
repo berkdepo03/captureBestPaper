@@ -22,6 +22,7 @@ export class StorageAdapter {
   private opfsRootDir: FileSystemDirectoryHandle | null = null;
   private idbDatabase: IDBDatabase | null = null;
   private readonly memoryStore = new Map<string, Blob>();
+  private readonly memoryPrefs = new Map<string, string>();
 
   constructor(sessionId?: string) {
     this.sessionId =
@@ -281,6 +282,65 @@ export class StorageAdapter {
         // Yoksay
       }
     }
+  }
+
+  /**
+   * Kullanıcı arayüz tercihlerini (örn. "Bir daha gösterme") oturum temizliğinden
+   * bağımsız şekilde OPFS / IndexedDB / bellek üzerinde kalıcı olarak saklar.
+   */
+  public async savePreference(key: string, value: string): Promise<void> {
+    await this.init();
+    const safeKey = this.sanitizeKey(key);
+    this.memoryPrefs.set(safeKey, value);
+    const blob = new Blob([value], { type: 'text/plain;charset=utf-8' });
+    if (this.opfsRootDir) {
+      try {
+        const fh = await this.opfsRootDir.getFileHandle(`__pref_${safeKey}.txt`, {
+          create: true,
+        });
+        const wr = await fh.createWritable();
+        await wr.write(blob);
+        await wr.close();
+      } catch {
+        // IndexedDB'ye yazmaya devam et
+      }
+    }
+    if (this.idbDatabase) {
+      try {
+        await this.idbPut(`__pagescanner_pref_${safeKey}`, blob);
+      } catch {
+        // Bellek kopyası korunur
+      }
+    }
+  }
+
+  public async loadPreference(key: string): Promise<string | null> {
+    await this.init();
+    const safeKey = this.sanitizeKey(key);
+    if (this.opfsRootDir) {
+      try {
+        const fh = await this.opfsRootDir.getFileHandle(`__pref_${safeKey}.txt`);
+        const file = await fh.getFile();
+        const text = await file.text();
+        this.memoryPrefs.set(safeKey, text);
+        return text;
+      } catch {
+        // IndexedDB dene
+      }
+    }
+    if (this.idbDatabase) {
+      try {
+        const blob = await this.idbGet(`__pagescanner_pref_${safeKey}`);
+        if (blob) {
+          const text = await blob.text();
+          this.memoryPrefs.set(safeKey, text);
+          return text;
+        }
+      } catch {
+        // Bellekten oku
+      }
+    }
+    return this.memoryPrefs.get(safeKey) ?? null;
   }
 
   public async dispose(): Promise<void> {

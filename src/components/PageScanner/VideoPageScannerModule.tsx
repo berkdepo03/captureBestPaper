@@ -1,5 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, Camera, CheckCircle2, Film, Sparkles, X } from 'lucide-react';
+import {
+  AlertCircle,
+  Camera,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Files,
+  FileText,
+  Film,
+  HelpCircle,
+  Layers,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { PAGE_SCANNER_CONFIG } from './config';
 import {
   buildNaturalAspectPdf,
@@ -13,18 +26,22 @@ import type {
   OrientationAngle,
   PageQuad,
   ScannerPipelineSettings,
+  ScanPageMode,
   StorageBackendType,
   VideoPageScannerProps,
 } from './types';
 import { CornerRefineModal } from './ui/CornerRefineModal';
 import { LiveCaptureStage } from './ui/LiveCaptureStage';
 import { PageReviewGallery } from './ui/PageReviewGallery';
+import { MODE_GUIDE_DETAILS, ScanModeGuidePanel } from './ui/ScanModeGuidePanel';
 import { ScannerHeaderBar } from './ui/ScannerHeaderBar';
 import {
   SCANNER_ENGINE_REVISION,
   VideoPageExtractorEngine,
   type VideoScanProgress,
 } from './videoPageExtractor';
+
+const HIDE_LIVE_GUIDE_PREF_KEY = 'hide_live_camera_guide';
 
 const INITIAL_TELEMETRY: MotionTelemetry = {
   state: 'IDLE',
@@ -88,6 +105,10 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
 
   const [isLiveCameraActive, setIsLiveCameraActive] = useState(false);
   const [isLiveCameraPaused, setIsLiveCameraPaused] = useState(false);
+  const [showModeGuideOnPage, setShowModeGuideOnPage] = useState(false);
+  const [showLiveGuideModal, setShowLiveGuideModal] = useState(false);
+  const [hideLiveGuideForever, setHideLiveGuideForever] = useState(false);
+  const hideLiveGuideRef = useRef(false);
   const [isProcessingVideo, setIsProcessingVideo] = useState(false);
   const [videoProgress, setVideoProgress] =
     useState<VideoScanProgress | null>(null);
@@ -124,6 +145,12 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
       .initialize()
       .then(async () => {
         setStorageBackend(engine.getStorageAdapter().getBackendType());
+        const hidePref = await engine
+          .getStorageAdapter()
+          .loadPreference(HIDE_LIVE_GUIDE_PREF_KEY);
+        const hidden = hidePref === '1';
+        hideLiveGuideRef.current = hidden;
+        setHideLiveGuideForever(hidden);
         const restored = await engine.restoreSavedSession();
         if (restored > 0) {
           setRestoredCountNotice(restored);
@@ -152,25 +179,35 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
     []
   );
 
-  const handleStartCamera = useCallback(async () => {
+  const handleStartCamera = useCallback(async (): Promise<boolean> => {
     const engine = engineRef.current;
     const videoEl = cameraVideoRef.current;
-    if (!engine || !videoEl) return;
+    if (!engine || !videoEl) return false;
 
     setErrorMessage(null);
     setRestoredCountNotice(0);
     try {
       await engine.startLiveCamera(videoEl);
       setIsLiveCameraActive(true);
-      setIsLiveCameraPaused(false);
+      if (!hideLiveGuideRef.current) {
+        engine.pauseLiveCamera();
+        setIsLiveCameraPaused(true);
+        setShowLiveGuideModal(true);
+      } else {
+        setIsLiveCameraPaused(false);
+        setShowLiveGuideModal(false);
+      }
+      return true;
     } catch (err: unknown) {
       setIsLiveCameraActive(false);
       setIsLiveCameraPaused(false);
+      setShowLiveGuideModal(false);
       setErrorMessage(
         err instanceof Error
           ? err.message
           : 'Kamera izni alınamadı. Dilerseniz "Galeriden Video Seç" sekmesini kullanabilirsiniz.'
       );
+      return false;
     }
   }, []);
 
@@ -178,11 +215,29 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
     engineRef.current?.stopLiveCamera();
     setIsLiveCameraActive(false);
     setIsLiveCameraPaused(false);
+    setShowLiveGuideModal(false);
     if ((engineRef.current?.getPages().length ?? 0) > 0) {
       globalThis.setTimeout(() => {
         gallerySectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }, 120);
     }
+  }, []);
+
+  const handleDismissLiveGuide = useCallback((dontShowAgain: boolean) => {
+    hideLiveGuideRef.current = dontShowAgain;
+    setHideLiveGuideForever(dontShowAgain);
+    setShowLiveGuideModal(false);
+    void engineRef.current
+      ?.getStorageAdapter()
+      .savePreference(HIDE_LIVE_GUIDE_PREF_KEY, dontShowAgain ? '1' : '0');
+    engineRef.current?.resumeLiveCamera();
+    setIsLiveCameraPaused(false);
+  }, []);
+
+  const handleOpenLiveGuide = useCallback(() => {
+    engineRef.current?.pauseLiveCamera();
+    setIsLiveCameraPaused(true);
+    setShowLiveGuideModal(true);
   }, []);
 
   const handlePauseCamera = useCallback(() => {
@@ -552,11 +607,90 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
         </div>
       )}
 
+      {/* KAĞIT ÇEKİM AKIŞI MODU (Canlı AI Çekim üstünde konumlandırıldı + GIF Rehberi) */}
+      <section
+        data-testid="scan-mode-selector-top"
+        className="bg-white border border-slate-300 rounded-xl p-3.5 sm:p-4 shadow-sm space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-xs sm:text-sm font-extrabold uppercase tracking-wide text-slate-900">
+              Kağıt Çekim Akışı Modu (Çekim Yönteminize Göre Seçin)
+            </h2>
+            <p className="text-xs text-slate-700 mt-0.5">
+              Canlı çekimde sayfa etiketleme ve kamera açılışındaki GIF yönlendirmesi seçtiğiniz moda göre çalışır.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowModeGuideOnPage((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-700 hover:bg-emerald-800 text-white cursor-pointer shrink-0"
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
+            {showModeGuideOnPage ? 'GIF Rehberini Gizle' : 'Nasıl Çekilmeli? (GIF Rehberi)'}
+            {showModeGuideOnPage ? (
+              <ChevronUp className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5" />
+            )}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          {(
+            [
+              { value: 'auto', icon: <Layers className="w-4 h-4 shrink-0" /> },
+              { value: 'single-sided', icon: <FileText className="w-4 h-4 shrink-0" /> },
+              { value: 'double-sided', icon: <Files className="w-4 h-4 shrink-0" /> },
+            ] as Array<{ value: ScanPageMode; icon: React.ReactNode }>
+          ).map((item) => {
+            const detail = MODE_GUIDE_DETAILS[item.value];
+            const active = settings.scanMode === item.value;
+            return (
+              <button
+                key={item.value}
+                type="button"
+                disabled={isProcessingVideo}
+                onClick={() => handleUpdateSettings({ scanMode: item.value })}
+                className={`flex flex-col items-start p-2.5 rounded-lg border-2 text-left transition-colors cursor-pointer disabled:cursor-not-allowed ${
+                  active
+                    ? 'bg-slate-900 border-slate-900 text-white shadow-sm'
+                    : 'bg-slate-50 border-slate-300 text-slate-900 hover:bg-slate-100'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5 text-xs font-extrabold">
+                  {item.icon}
+                  {detail.shortTitle}
+                </span>
+                <span
+                  className={`text-xs mt-0.5 ${
+                    active ? 'text-slate-200' : 'text-slate-700'
+                  }`}
+                >
+                  {detail.shortHint}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {showModeGuideOnPage && (
+          <ScanModeGuidePanel
+            activeMode={settings.scanMode}
+            disabled={isProcessingVideo}
+            onSelectMode={(mode) => handleUpdateSettings({ scanMode: mode })}
+          />
+        )}
+      </section>
+
       {/* CANLI VİZÖR VEYA VİDEO SEÇİM ALANI */}
       <LiveCaptureStage
         sourceTab={sourceTab}
+        scanMode={settings.scanMode}
         isLiveCameraActive={isLiveCameraActive}
         isLiveCameraPaused={isLiveCameraPaused}
+        showLiveGuideModal={showLiveGuideModal}
+        hideLiveGuideForever={hideLiveGuideForever}
         pageCount={pages.length}
         pendingReviewPage={pendingReviewPage}
         loadArchivalUrl={loadArchivalUrl}
@@ -569,6 +703,8 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
         onStopCamera={handleStopCamera}
         onPauseCamera={handlePauseCamera}
         onResumeCamera={handleResumeCamera}
+        onDismissLiveGuide={handleDismissLiveGuide}
+        onOpenLiveGuide={handleOpenLiveGuide}
         onToggleTorch={handleToggleTorch}
         onToggleAutoCapture={handleToggleAutoCapture}
         onManualCapture={handleManualCapture}
@@ -586,7 +722,6 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
         modelStatus={modelStatus}
         storageBackend={storageBackend}
         disabled={isProcessingVideo}
-        defaultShowGuide={false}
         onUpdateSettings={handleUpdateSettings}
       />
 

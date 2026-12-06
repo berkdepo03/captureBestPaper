@@ -128,6 +128,7 @@ export class VideoPageExtractorEngine {
   private gpuFocusCtx: CanvasRenderingContext2D | null = null;
   private fullCanvas: HTMLCanvasElement | null = null;
   private fullCtx: CanvasRenderingContext2D | null = null;
+  private burstCanvases: HTMLCanvasElement[] = [];
 
   private liveCornersCache: PageQuad | null = null;
   private liveHasDocCache = false;
@@ -136,13 +137,16 @@ export class VideoPageExtractorEngine {
   private livePhase: LiveCapturePhase = 'idle';
   private liveCornerDetectInFlight = false;
   private liveLastAiCornerMs = 0;
+  private liveLastAiResponseMs = 0;
+  private liveLastIdleTelemetryPhase: LiveCapturePhase | null = null;
   private liveSmoothedQuad: PageQuad | null = null;
   private liveFraming: LiveFramingGuidance | null = null;
   private liveLockStartMs: number | null = null;
   private liveLockProgress = 0;
   private liveBurstInFlight = false;
   private liveBurstCount = 0;
-  private readonly liveBurstTotal = 5;
+  private readonly liveBurstTotal = 3;
+  private liveFrozenPreviewUrl: string | null = null;
   private liveLastSharpness = 0;
   private liveLastMotionDiff = 0;
   private liveLastMotionRatio = 0;
@@ -380,17 +384,9 @@ export class VideoPageExtractorEngine {
       {
         video: {
           facingMode: { ideal: 'environment' },
-          width: { ideal: PAGE_SCANNER_CONFIG.image.idealCameraWidth, min: 1280 },
-          height: { ideal: PAGE_SCANNER_CONFIG.image.idealCameraHeight, min: 720 },
+          width: { ideal: 1920, max: 2560 },
+          height: { ideal: 1080, max: 2560 },
           frameRate: { ideal: 30 },
-        },
-        audio: false,
-      },
-      {
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 2560, min: 1280 },
-          height: { ideal: 1440, min: 720 },
         },
         audio: false,
       },
@@ -399,6 +395,14 @@ export class VideoPageExtractorEngine {
           facingMode: { ideal: 'environment' },
           width: { ideal: 1920 },
           height: { ideal: 1080 },
+        },
+        audio: false,
+      },
+      {
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
         },
         audio: false,
       },
@@ -497,18 +501,21 @@ export class VideoPageExtractorEngine {
     this.livePhase = 'searching';
     this.liveCornerDetectInFlight = false;
     this.liveLastAiCornerMs = 0;
+    this.liveLastAiResponseMs = 0;
+    this.liveLastIdleTelemetryPhase = null;
     this.liveSmoothedQuad = null;
     this.liveFraming = evaluateLiveFramingGuidance(null, 0, 0);
     this.liveLockStartMs = null;
     this.liveLockProgress = 0;
     this.liveBurstInFlight = false;
     this.liveBurstCount = 0;
+    this.liveFrozenPreviewUrl = null;
     this.livePrevCoarse = null;
     this.liveAwaitingNextInkMap48 = null;
     this.liveAwaitingDiffStreak = 0;
     this.liveAwaitingEmptyStreak = 0;
     this.livePendingReviewPageId = null;
-    this.liveCooldownUntilMs = performance.now() + 600;
+    this.liveCooldownUntilMs = performance.now() + 500;
     this.liveMissedQuadStreak = 0;
     this.liveLastCaptureNotice =
       this.pages.length > 0
@@ -516,7 +523,7 @@ export class VideoPageExtractorEngine {
         : null;
 
     let lastStepTime = 0;
-    const minIntervalMs = 75;
+    const minIntervalMs = 115;
 
     const tick = (nowMs: number) => {
       if (!this.liveRunning) return;
@@ -542,25 +549,33 @@ export class VideoPageExtractorEngine {
       }
 
       // Kullanıcı çekilen fotoğrafı tam ekranda onaylıyorken ('Tamam' / 'Yeniden Çek') kamera analizi tamamen durur
+      // ve gereksiz React yeniden çizimleri önlenir (akıcı zoom/pan için).
       if (this.livePendingReviewPageId || this.livePhase === 'reviewing') {
-        this.livePhase = 'reviewing';
-        this.emitTelemetry();
+        if (this.livePhase !== 'reviewing' || this.liveLastIdleTelemetryPhase !== 'reviewing') {
+          this.livePhase = 'reviewing';
+          this.liveLastIdleTelemetryPhase = 'reviewing';
+          this.emitTelemetry();
+        }
         return;
       }
 
       if (this.livePaused) {
-        this.livePhase = 'paused';
-        this.emitTelemetry();
+        if (this.livePhase !== 'paused' || this.liveLastIdleTelemetryPhase !== 'paused') {
+          this.livePhase = 'paused';
+          this.liveLastIdleTelemetryPhase = 'paused';
+          this.emitTelemetry();
+        }
         return;
       }
 
       if (this.liveBurstInFlight) {
-        this.emitTelemetry();
         return;
       }
 
-      // KRİTİK: Dikey telefon kamerasında 320x240 ezilmesi yaşanmaması için en-boy oranını %100 koruyan örnekleyici!
-      const sample = this.sampleAnalysisFrame(videoEl);
+      this.liveLastIdleTelemetryPhase = null;
+
+      // KRİTİK: İki aşamalı GPU->CPU 320px en-boy oranı korumalı örnekleyici (~100x daha az bant genişliği!)
+      const sample = this.sampleAnalysisFrame(videoEl, undefined, undefined, 320);
       if (!sample) return;
 
       const curCoarse = computeCoarseGrid32x24(sample.gray, sample.width, sample.height);
@@ -576,8 +591,8 @@ export class VideoPageExtractorEngine {
       this.liveLastMotionRatio = coreRatio;
       this.liveLastSharpness = computeLaplacianVariance(sample.gray, sample.width, sample.height);
 
-      // Asenkron AI Köşe Tespiti (DocAligner/YOLO11 ONNX Worker; dikey/yatay oran bozulmadan!)
-      if (!this.liveCornerDetectInFlight && !this.workerBusy && nowMs - this.liveLastAiCornerMs >= 130) {
+      // Asenkron Hızlı AI Köşe Tespiti (256x256 DocAligner Worker — 960x960 YOLO gecikmesi olmadan akıcı takip!)
+      if (!this.liveCornerDetectInFlight && !this.workerBusy && nowMs - this.liveLastAiCornerMs >= 180) {
         this.liveCornerDetectInFlight = true;
         this.liveLastAiCornerMs = nowMs;
         const copy = new Uint8ClampedArray(sample.rgba);
@@ -585,6 +600,7 @@ export class VideoPageExtractorEngine {
           .detectCornersOnly(copy.buffer as ArrayBuffer, sample.width, sample.height)
           .then((det) => {
             if (!this.liveRunning || this.livePendingReviewPageId) return;
+            this.liveLastAiResponseMs = performance.now();
             this.updateLiveQuadCache(det.hasDocument, det.cornersNormalized);
           })
           .catch(() => {
@@ -595,8 +611,11 @@ export class VideoPageExtractorEngine {
           });
       }
 
-      // Worker yanıtı gelene kadar veya AI geçici kaçırdığında oran-korumalı geometrik önizleme
-      if (!this.liveSmoothedQuad || nowMs - this.liveLastAiCornerMs > 480) {
+      // Ana iş parçacığını yormamak için geometrik yedeği yalnızca worker meşgul DEĞİLSE ve AI yanıtı gecikmişse çalıştır
+      if (
+        !this.liveCornerDetectInFlight &&
+        (!this.liveSmoothedQuad || nowMs - this.liveLastAiResponseMs > 950)
+      ) {
         const previewGeo = detectCornersGeometricFallback(
           sample.rgba,
           sample.width,
@@ -604,7 +623,7 @@ export class VideoPageExtractorEngine {
         );
         if (previewGeo.hasDocument) {
           this.updateLiveQuadCache(true, previewGeo.cornersNormalized);
-        } else if (nowMs - this.liveLastAiCornerMs > 480) {
+        } else if (nowMs - this.liveLastAiResponseMs > 950) {
           this.updateLiveQuadCache(false, null);
         }
       }
@@ -682,8 +701,8 @@ export class VideoPageExtractorEngine {
         return;
       }
 
-      // Yeşil Mükemmel Kadraj Kilidi -> Otomatik çekim açıksa 360 ms sabit durunca 5-kare seri çekim + tam ekran onay!
-      const isSteady = meanDiff <= 3.4 && coreRatio <= 0.08;
+      // Yeşil Mükemmel Kadraj Kilidi -> Otomatik çekim açıksa 300 ms sabit durunca hızlı 3-kare seri çekim + anlık donma!
+      const isSteady = meanDiff <= 3.6 && coreRatio <= 0.085;
       if (
         this.liveAutoCaptureEnabled &&
         this.liveFraming.isOptimal &&
@@ -694,7 +713,7 @@ export class VideoPageExtractorEngine {
         if (this.liveLockStartMs === null) {
           this.liveLockStartMs = nowMs;
         }
-        this.liveLockProgress = Math.min(1, (nowMs - this.liveLockStartMs) / 360);
+        this.liveLockProgress = Math.min(1, (nowMs - this.liveLockStartMs) / 300);
         if (this.liveLockProgress >= 1) {
           this.liveLockStartMs = null;
           this.liveLockProgress = 1;
@@ -765,8 +784,9 @@ export class VideoPageExtractorEngine {
   }
 
   /**
-   * Kadraj yeşil onaylandığında veya manuel çekime basıldığında 5 kare seri fotoğraf yakalar,
-   * ÜST+ORTA+ALT keskinliği ve elsizliği en yüksek TEK kareyi seçip AI worker'a gönderir.
+   * Kadraj yeşil onaylandığında veya manuel çekime basıldığında hızlı 3 kare GPU-destekli seri fotoğraf yakalar.
+   * 3. kare alındığı ANDA vizör dondurulur ve "Çekim Alındı — telefonu hareket ettirebilirsiniz" bildirimi verilir;
+   * ardından en keskin TEK kare arka planda hızlıca düzleştirilip onay ekranına gönderilir.
    */
   private async executeLiveBurstCapture(
     videoEl: HTMLVideoElement,
@@ -779,11 +799,23 @@ export class VideoPageExtractorEngine {
     this.workerBusy = true;
     this.livePhase = 'bursting';
     this.liveBurstCount = 0;
+    this.liveFrozenPreviewUrl = null;
+    this.emitTelemetry();
 
-    let bestCandidate: {
-      rgba: Uint8ClampedArray;
-      width: number;
-      height: number;
+    const vw = videoEl.videoWidth;
+    const vh = videoEl.videoHeight;
+    const maxLiveEdge = 2560;
+    const capScale = Math.min(1, maxLiveEdge / Math.max(1, Math.max(vw, vh)));
+    const cw = Math.max(64, Math.round(vw * capScale));
+    const ch = Math.max(64, Math.round(vh * capScale));
+    const totalBurst = this.liveBurstTotal;
+
+    while (this.burstCanvases.length < totalBurst) {
+      this.burstCanvases.push(document.createElement('canvas'));
+    }
+
+    let bestMeta: {
+      canvasIdx: number;
       sharpnessScore: number;
       sourceTimestampSec: number;
       sampleCoarse: Float32Array;
@@ -792,71 +824,112 @@ export class VideoPageExtractorEngine {
     } | null = null;
 
     try {
-      const totalBurst = this.liveBurstTotal;
+      const fallbackQuad: PageQuad = this.liveSmoothedQuad ?? [
+        { x: 0.06, y: 0.06 },
+        { x: 0.94, y: 0.06 },
+        { x: 0.94, y: 0.94 },
+        { x: 0.06, y: 0.94 },
+      ];
+
       for (let i = 0; i < totalBurst; i++) {
         if (!this.liveRunning && !forceManual) break;
-        const full = this.captureFullResRgba(videoEl);
-        const sample = this.sampleAnalysisFrame(videoEl);
-        if (full && sample) {
-          const fallbackQuad: PageQuad = this.liveSmoothedQuad ?? [
-            { x: 0.06, y: 0.06 },
-            { x: 0.94, y: 0.06 },
-            { x: 0.94, y: 0.94 },
-            { x: 0.06, y: 0.94 },
-          ];
-          const spatial = computeSpatialQuadFocusScore(
-            full.rgba,
-            full.width,
-            full.height,
-            fallbackQuad
-          );
-          const suit = evaluateFrameSuitability(
-            sample.rgba,
-            sample.width,
-            sample.height,
-            fallbackQuad,
-            24
-          );
-          // Üst + alt ortalama keskinlik ve el penaltısı ile en net kareyi seç
-          const sharpScore =
-            spatial.compositeScore > 0
-              ? spatial.topScore * 0.45 + spatial.botScore * 0.30 + spatial.midScore * 0.25
-              : computeLaplacianVariance(sample.gray, sample.width, sample.height);
-          const qual = sharpScore * suit.handPenalty * (suit.isSeverelyClipped ? 0.1 : 1.0);
+        const bCanvas = this.burstCanvases[i]!;
+        if (bCanvas.width !== cw || bCanvas.height !== ch) {
+          bCanvas.width = cw;
+          bCanvas.height = ch;
+        }
+        const bCtx = bCanvas.getContext('2d', { willReadFrequently: true });
+        if (bCtx) {
+          // 1) Anlık donanım GPU yakalama (~2 ms — seri çekimde ağır 33 MB getImageData YAPILMAZ!)
+          bCtx.drawImage(videoEl, 0, 0, cw, ch);
+          // 2) 480px küçültülmüş örnek üzerinde hızlı üst/orta/alt keskinlik + el değerlendirmesi (~3 ms)
+          const sample = this.sampleAnalysisFrame(bCanvas, cw, ch, 480);
+          if (sample) {
+            const spatial = computeSpatialQuadFocusScore(
+              sample.rgba,
+              sample.width,
+              sample.height,
+              fallbackQuad
+            );
+            const suit = evaluateFrameSuitability(
+              sample.rgba,
+              sample.width,
+              sample.height,
+              fallbackQuad,
+              24
+            );
+            const sharpScore =
+              spatial.compositeScore > 0
+                ? spatial.topScore * 0.45 + spatial.botScore * 0.30 + spatial.midScore * 0.25
+                : computeLaplacianVariance(sample.gray, sample.width, sample.height);
+            const qual = sharpScore * suit.handPenalty * (suit.isSeverelyClipped ? 0.1 : 1.0);
 
-          if (!bestCandidate || qual > bestCandidate.qualityScore) {
-            bestCandidate = {
-              rgba: full.rgba,
-              width: full.width,
-              height: full.height,
-              sharpnessScore: sharpScore,
-              sourceTimestampSec: Math.round((Date.now() % 1000000) / 10) / 100,
-              sampleCoarse: computeCoarseGrid32x24(sample.gray, sample.width, sample.height),
-              qualityScore: qual,
-              quadInkMap48: computeQuadInkMap48FromSample(
-                sample.gray,
-                sample.width,
-                sample.height,
-                fallbackQuad
-              ),
-            };
+            if (!bestMeta || qual > bestMeta.qualityScore) {
+              bestMeta = {
+                canvasIdx: i,
+                sharpnessScore: sharpScore,
+                sourceTimestampSec: Math.round((Date.now() % 1000000) / 10) / 100,
+                sampleCoarse: computeCoarseGrid32x24(sample.gray, sample.width, sample.height),
+                qualityScore: qual,
+                quadInkMap48: computeQuadInkMap48FromSample(
+                  sample.gray,
+                  sample.width,
+                  sample.height,
+                  fallbackQuad
+                ),
+              };
+            }
           }
         }
         this.liveBurstCount = i + 1;
         this.emitTelemetry();
         if (i < totalBurst - 1) {
-          await new Promise<void>((r) => globalThis.setTimeout(r, 56));
+          await new Promise<void>((r) => globalThis.setTimeout(r, 110));
         }
       }
 
-      if (!bestCandidate) {
+      if (!bestMeta) {
         this.livePhase = this.liveRunning ? 'searching' : 'idle';
         this.emitTelemetry();
         return false;
       }
 
+      const winningCanvas = this.burstCanvases[bestMeta.canvasIdx]!;
+      const winningCtx = winningCanvas.getContext('2d', { willReadFrequently: true });
+      if (!winningCtx) {
+        this.livePhase = this.liveRunning ? 'searching' : 'idle';
+        this.emitTelemetry();
+        return false;
+      }
+
+      // KRİTİK UX: 3. kare tamamlandığı ANDA kamera çekimi %100 BİTTİ!
+      // Vizörü hemen kazanan karede dondur, deklanşör sesi/flaşını şimdi çal ve
+      // kullanıcıya "Telefonu hareket ettirebilirsiniz" mesajını anında göster!
+      this.liveFrozenPreviewUrl = createQuickFrozenDataUrl(winningCanvas, cw, ch, 640);
       this.livePhase = 'processing';
+      this.liveLastCaptureTsMs = Date.now();
       this.emitTelemetry();
+
+      // Tarayıcının donmuş kareyi ve yeşil "Telefonu hareket ettirebilirsiniz" kartını
+      // piksel okumadan önce ekrana çizmesi için 1 kare nefes ver:
+      await new Promise<void>((r) => globalThis.requestAnimationFrame(() => r()));
+
+      const winningImgData = winningCtx.getImageData(0, 0, cw, ch);
+      const origBlobPromise = canvasToJpegBlob(
+        winningCanvas,
+        PAGE_SCANNER_CONFIG.image.sourceFrameJpegQuality
+      );
+
+      const bestCandidate = {
+        rgba: winningImgData.data,
+        width: cw,
+        height: ch,
+        sharpnessScore: bestMeta.sharpnessScore,
+        sourceTimestampSec: bestMeta.sourceTimestampSec,
+        sampleCoarse: bestMeta.sampleCoarse,
+        qualityScore: bestMeta.qualityScore,
+        quadInkMap48: bestMeta.quadInkMap48,
+      };
 
       const prevCount = this.pages.length;
       const prevDup = this.skippedDuplicateCount;
@@ -865,6 +938,10 @@ export class VideoPageExtractorEngine {
         forceManualCapture: forceManual,
         sawEmptySceneTransition: !this.lastCapturedSampleCoarse,
         qualityScore: bestCandidate.qualityScore,
+        fastLiveMode: true,
+        maxOutputLongEdge: 2200,
+        liveHintCorners: this.liveSmoothedQuad ?? undefined,
+        preEncodedOrigBlobPromise: origBlobPromise,
       });
 
       // Kullanıcı manuel deklanşöre bastıysa ve yapay zeka zeminden emin olamadığı için reddettiyse,
@@ -886,6 +963,9 @@ export class VideoPageExtractorEngine {
             sawEmptySceneTransition: true,
             qualityScore: bestCandidate.qualityScore,
             overrideCornersNormalized: manualQuad,
+            fastLiveMode: true,
+            maxOutputLongEdge: 2200,
+            preEncodedOrigBlobPromise: origBlobPromise,
           }
         );
       }
@@ -897,25 +977,26 @@ export class VideoPageExtractorEngine {
         this.liveAwaitingDiffStreak = 0;
         this.liveAwaitingEmptyStreak = 0;
         // Çekimden sonra otomatik sıradakine GEÇMEZ; kullanıcı tam ekranda 'Tamam' veya 'Yeniden Çek' der!
+        this.liveFrozenPreviewUrl = null;
         this.livePendingReviewPageId = added.id;
         this.livePhase = this.liveRunning ? 'reviewing' : 'idle';
         this.liveLastCaptureNotice = `${added.label} yakalandı — Onaylayın veya yeniden çekin`;
-        this.liveLastCaptureTsMs = Date.now();
         this.emitTelemetry();
         return true;
       }
 
       if (ok && this.pages.length === prevCount && this.pages.length > 0) {
         const updated = this.pages[this.pages.length - 1]!;
+        this.liveFrozenPreviewUrl = null;
         this.livePendingReviewPageId = updated.id;
         this.livePhase = this.liveRunning ? 'reviewing' : 'idle';
         this.liveLastCaptureNotice = `${updated.label} güncellendi — Kontrol edin`;
-        this.liveLastCaptureTsMs = Date.now();
         this.emitTelemetry();
         return true;
       }
 
       if (this.skippedDuplicateCount > prevDup) {
+        this.liveFrozenPreviewUrl = null;
         this.liveAwaitingNextInkMap48 = bestCandidate.quadInkMap48 ?? null;
         this.livePhase = this.liveRunning ? 'awaiting-next' : 'idle';
         this.liveLastCaptureNotice = 'Bu kağıt zaten onaylanmış — Sıradaki kağıda geçin';
@@ -923,6 +1004,7 @@ export class VideoPageExtractorEngine {
         return false;
       }
 
+      this.liveFrozenPreviewUrl = null;
       this.livePhase = this.liveRunning ? 'searching' : 'idle';
       this.liveLockStartMs = null;
       this.liveLockProgress = 0;
@@ -936,6 +1018,7 @@ export class VideoPageExtractorEngine {
       this.workerBusy = false;
       this.liveLockStartMs = null;
       this.liveLockProgress = 0;
+      this.liveFrozenPreviewUrl = null;
       this.emitTelemetry();
     }
   }
@@ -946,6 +1029,7 @@ export class VideoPageExtractorEngine {
    */
   public confirmPendingLiveCapture(): void {
     this.livePendingReviewPageId = null;
+    this.liveLastIdleTelemetryPhase = null;
     this.liveAwaitingDiffStreak = 0;
     this.liveAwaitingEmptyStreak = 0;
     this.liveLockStartMs = null;
@@ -963,6 +1047,7 @@ export class VideoPageExtractorEngine {
   public async rejectPendingLiveCapture(): Promise<void> {
     const pageId = this.livePendingReviewPageId;
     this.livePendingReviewPageId = null;
+    this.liveLastIdleTelemetryPhase = null;
     if (pageId) {
       await this.deletePage(pageId);
     }
@@ -1008,6 +1093,7 @@ export class VideoPageExtractorEngine {
   public resumeLiveCamera(): void {
     if (!this.liveRunning) return;
     this.livePaused = false;
+    this.liveLastIdleTelemetryPhase = null;
     this.livePhase = 'searching';
     this.liveLockStartMs = null;
     this.liveLockProgress = 0;
@@ -1046,7 +1132,9 @@ export class VideoPageExtractorEngine {
     this.liveRunning = false;
     this.livePaused = false;
     this.livePhase = 'idle';
+    this.liveLastIdleTelemetryPhase = null;
     this.livePendingReviewPageId = null;
+    this.liveFrozenPreviewUrl = null;
     this.liveFraming = null;
     this.liveLockStartMs = null;
     this.liveLockProgress = 0;
@@ -2737,20 +2825,26 @@ export class VideoPageExtractorEngine {
       sawEmptySceneTransition: boolean;
       qualityScore: number;
       overrideCornersNormalized?: PageQuad;
+      fastLiveMode?: boolean;
+      maxOutputLongEdge?: number;
+      liveHintCorners?: PageQuad;
+      preEncodedOrigBlobPromise?: Promise<Blob>;
     }
   ): Promise<boolean> {
-    const origBlob = await encodeRgbaToJpegBlob(
-      candidate.rgba,
-      candidate.width,
-      candidate.height,
-      PAGE_SCANNER_CONFIG.image.sourceFrameJpegQuality
-    );
+    const origBlobPromise =
+      opts.preEncodedOrigBlobPromise ??
+      encodeRgbaToJpegBlob(
+        candidate.rgba,
+        candidate.width,
+        candidate.height,
+        PAGE_SCANNER_CONFIG.image.sourceFrameJpegQuality
+      );
 
     const marginPreset = this.settings.edgeMarginPreset ?? 'balanced';
     const outwardMarginRatio =
       PAGE_SCANNER_CONFIG.image.edgeMarginRatios[marginPreset];
 
-    const res = await this.workerHost.processFrame({
+    const workerPromise = this.workerHost.processFrame({
       requestId: `frame_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       rgbaBuffer: candidate.rgba.buffer as ArrayBuffer,
       width: candidate.width,
@@ -2759,7 +2853,12 @@ export class VideoPageExtractorEngine {
       autoOrientation: this.settings.autoOrientation,
       outwardMarginRatio,
       overrideCornersNormalized: opts.overrideCornersNormalized,
+      fastLiveMode: opts.fastLiveMode,
+      maxOutputLongEdge: opts.maxOutputLongEdge,
+      liveHintCorners: opts.liveHintCorners,
     });
+
+    const [origBlob, res] = await Promise.all([origBlobPromise, workerPromise]);
 
     this.stateMachine.notifyCaptureComplete(res.hasDocument);
     this.liveHasDocCache = res.hasDocument;
@@ -3071,7 +3170,8 @@ export class VideoPageExtractorEngine {
   private sampleAnalysisFrame(
     sourceEl: HTMLVideoElement | HTMLCanvasElement,
     srcW?: number,
-    srcH?: number
+    srcH?: number,
+    maxAnalysisEdge = 480
   ): {
     rgba: Uint8ClampedArray;
     gray: Uint8Array;
@@ -3086,7 +3186,6 @@ export class VideoPageExtractorEngine {
       (sourceEl instanceof HTMLVideoElement ? sourceEl.videoHeight : sourceEl.height);
     if (vw === 0 || vh === 0) return null;
 
-    const maxAnalysisEdge = 480;
     const scale = Math.min(1, maxAnalysisEdge / Math.max(vw, vh));
     const aw = Math.max(64, Math.round(vw * scale));
     const ah = Math.max(64, Math.round(vh * scale));
@@ -3104,7 +3203,27 @@ export class VideoPageExtractorEngine {
       this.focusCanvas.height = ah;
     }
 
-    this.focusCtx.drawImage(sourceEl, 0, 0, aw, ah);
+    // İki aşamalı GPU->CPU küçültme: Canlı <video> dokusunu GPU üzerinde önce küçük tuvale çizerek
+    // yüksek çözünürlüklü tam kare CPU geri-okuma darboğazını ortadan kaldırır!
+    if (sourceEl instanceof HTMLVideoElement) {
+      if (!this.gpuFocusCanvas) {
+        this.gpuFocusCanvas = document.createElement('canvas');
+        this.gpuFocusCtx = this.gpuFocusCanvas.getContext('2d', { alpha: false });
+      }
+      if (this.gpuFocusCanvas && this.gpuFocusCtx) {
+        if (this.gpuFocusCanvas.width !== aw || this.gpuFocusCanvas.height !== ah) {
+          this.gpuFocusCanvas.width = aw;
+          this.gpuFocusCanvas.height = ah;
+        }
+        this.gpuFocusCtx.drawImage(sourceEl, 0, 0, aw, ah);
+        this.focusCtx.drawImage(this.gpuFocusCanvas, 0, 0);
+      } else {
+        this.focusCtx.drawImage(sourceEl, 0, 0, aw, ah);
+      }
+    } else {
+      this.focusCtx.drawImage(sourceEl, 0, 0, aw, ah);
+    }
+
     const imgData = this.focusCtx.getImageData(0, 0, aw, ah);
     const gray = rgbaToGrayscale(imgData.data, aw * ah);
     return { rgba: imgData.data, gray, width: aw, height: ah };
@@ -3264,6 +3383,11 @@ export class VideoPageExtractorEngine {
       this.fullCanvas = null;
       this.fullCtx = null;
     }
+    for (const c of this.burstCanvases) {
+      c.width = 0;
+      c.height = 0;
+    }
+    this.burstCanvases = [];
   }
 
   private emitTelemetry(): void {
@@ -3303,6 +3427,7 @@ export class VideoPageExtractorEngine {
       lastCaptureTimestampMs: this.liveLastCaptureTsMs,
       pendingReviewPageId: this.livePendingReviewPageId,
       liveAutoCaptureEnabled: this.liveAutoCaptureEnabled,
+      liveFrozenPreviewUrl: liveActive ? this.liveFrozenPreviewUrl : null,
       cameraCapabilities: this.liveCameraCapabilities,
     });
   }
@@ -3417,31 +3542,56 @@ async function encodePageOutputs(
   srcCtx.putImageData(new ImageData(clampedCopy, width, height), 0, 0);
 
   try {
-    const archivalBlob = await canvasToJpegBlob(
-      srcCanvas,
-      PAGE_SCANNER_CONFIG.image.archivalJpegQuality
-    );
-
-    const aiBlob = await resizeCanvasToJpegBlob(
-      srcCanvas,
-      width,
-      height,
-      PAGE_SCANNER_CONFIG.image.aiUploadMaxLongEdgePx,
-      PAGE_SCANNER_CONFIG.image.aiUploadJpegQuality
-    );
-
-    const previewBlob = await resizeCanvasToJpegBlob(
-      srcCanvas,
-      width,
-      height,
-      PAGE_SCANNER_CONFIG.image.previewMaxLongEdgePx,
-      PAGE_SCANNER_CONFIG.image.previewJpegQuality
-    );
+    const [archivalBlob, aiBlob, previewBlob] = await Promise.all([
+      canvasToJpegBlob(
+        srcCanvas,
+        PAGE_SCANNER_CONFIG.image.archivalJpegQuality
+      ),
+      resizeCanvasToJpegBlob(
+        srcCanvas,
+        width,
+        height,
+        PAGE_SCANNER_CONFIG.image.aiUploadMaxLongEdgePx,
+        PAGE_SCANNER_CONFIG.image.aiUploadJpegQuality
+      ),
+      resizeCanvasToJpegBlob(
+        srcCanvas,
+        width,
+        height,
+        PAGE_SCANNER_CONFIG.image.previewMaxLongEdgePx,
+        PAGE_SCANNER_CONFIG.image.previewJpegQuality
+      ),
+    ]);
 
     return { archivalBlob, aiBlob, previewBlob };
   } finally {
     srcCanvas.width = 0;
     srcCanvas.height = 0;
+  }
+}
+
+function createQuickFrozenDataUrl(
+  srcCanvas: HTMLCanvasElement,
+  srcW: number,
+  srcH: number,
+  maxLongEdge = 640
+): string | null {
+  try {
+    const scale = Math.min(1, maxLongEdge / Math.max(1, Math.max(srcW, srcH)));
+    const dw = Math.max(64, Math.round(srcW * scale));
+    const dh = Math.max(64, Math.round(srcH * scale));
+    const tmp = document.createElement('canvas');
+    tmp.width = dw;
+    tmp.height = dh;
+    const ctx = tmp.getContext('2d', { alpha: false });
+    if (!ctx) return null;
+    ctx.drawImage(srcCanvas, 0, 0, dw, dh);
+    const url = tmp.toDataURL('image/jpeg', 0.72);
+    tmp.width = 0;
+    tmp.height = 0;
+    return url;
+  } catch {
+    return null;
   }
 }
 

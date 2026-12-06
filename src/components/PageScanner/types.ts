@@ -186,6 +186,7 @@ export interface MotionTelemetry {
   lastCaptureTimestampMs?: number;
   pendingReviewPageId?: string | null;
   liveAutoCaptureEnabled?: boolean;
+  liveFrozenPreviewUrl?: string | null;
   cameraCapabilities?: LiveCameraCapabilities | null;
 }
 
@@ -222,6 +223,9 @@ export interface WorkerProcessRequest {
   overrideCornersNormalized?: PageQuad;
   skipAutoDeskew?: boolean;
   additionalRotation?: OrientationAngle;
+  fastLiveMode?: boolean;
+  maxOutputLongEdge?: number;
+  liveHintCorners?: PageQuad;
 }
 
 export interface WorkerProcessResult {

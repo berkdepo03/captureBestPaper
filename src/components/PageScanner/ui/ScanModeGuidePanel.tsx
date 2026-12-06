@@ -17,11 +17,14 @@ interface ScanModeGuidePanelProps {
   onSelectMode: (mode: ScanPageMode) => void;
 }
 
-interface ModeGuideDetail {
+export interface ModeGuideDetail {
   mode: ScanPageMode;
+  shortTitle: string;
+  shortHint: string;
   badge: string;
   title: string;
   startConditionAnswer: string;
+  liveQuickTips: string[];
   steps: string[];
   aiEffects: Array<{
     heading: string;
@@ -29,13 +32,20 @@ interface ModeGuideDetail {
   }>;
 }
 
-const MODE_GUIDE_DETAILS: Record<ScanPageMode, ModeGuideDetail> = {
+export const MODE_GUIDE_DETAILS: Record<ScanPageMode, ModeGuideDetail> = {
   auto: {
     mode: 'auto',
+    shortTitle: 'Yığından Çekme / Otomatik',
+    shortHint: 'Üst üste desteden sırayla çek-al',
     badge: 'ÖNERİLEN VARSAYILAN MOD',
     title: 'Yığından Çekme / Otomatik Akış — Nasıl Çekim Yapılmalı?',
     startConditionAnswer:
       'Masada TÜM KAĞIT DESTESİ (YIĞIN) hazır dururken doğrudan kayda başlayın; başta veya sayfalar arasında boş masa göstermenize gerek yoktur.',
+    liveQuickTips: [
+      'Kağıt destesini üst üste koyun ve 4 kenarı mavi çerçeve içinde görünür tutun.',
+      'Yeşil çerçeve dolup 3 kare alındığında "Çekim Alındı" uyarısı çıkar — o anda telefonu rahatça hareket ettirebilirsiniz.',
+      'Onaylayıp üstteki kağıdı çekin; alttaki yeni sınav kağıdıyla devam edin.',
+    ],
     steps: [
       'Kağıt destesini (yığını) düz zemine üst üste yerleştirin; telefonu yukarıdan dik tutup kağıdın 4 kenarının da ekranda tam görünmesini sağlayın.',
       'Kaydı başlatın; eliniz kağıt üzerinde değilken ~1 saniye sabit bekleyin (en üstteki 1. sayfa otomatik alınır).',
@@ -61,10 +71,17 @@ const MODE_GUIDE_DETAILS: Record<ScanPageMode, ModeGuideDetail> = {
   },
   'single-sided': {
     mode: 'single-sided',
+    shortTitle: 'Sadece Ön Yüz (Tek Tek)',
+    shortHint: 'Boş zemine koy -> elini çek -> al',
     badge: 'TEK YÜZLÜ KAĞITLAR İÇİN EN TEMİZ AKIŞ',
     title: 'Sadece Ön Yüz (Tek Tek Koy-Çek) — Nasıl Çekim Yapılmalı?',
     startConditionAnswer:
       'En yüksek doğruluk için kayda 0.5 saniye BOŞ ZEMİN ile başlayıp kağıtları tek tek koyup kaldırmanız önerilir (ilk kağıt baştan masadaysa ve eliniz dışarıdaysa ilk sayfayı da yakalar).',
+    liveQuickTips: [
+      'Kağıdı zıt renkli düz zemine yerleştirip elinizi kadrajdan çekin.',
+      'Yeşil kilit ile 3 hızlı kare alınıp "Çekim Alındı" göründüğünde telefonu hareket ettirebilirsiniz.',
+      'Onayladıktan sonra kağıdı kaldırıp sıradaki tek yüzlü sınav kağıdını koyun.',
+    ],
     steps: [
       'Düz ve kağıtla zıt renkli bir masa/zemin üzerinde kaydı başlatın.',
       '1. kağıdı 4 kenarı da ekrana tam sığacak şekilde ortaya bırakın.',
@@ -91,10 +108,17 @@ const MODE_GUIDE_DETAILS: Record<ScanPageMode, ModeGuideDetail> = {
   },
   'double-sided': {
     mode: 'double-sided',
+    shortTitle: 'Arkalı-Önlü (Çift Yüz)',
+    shortHint: 'Ön yüzü çek -> ters çevir -> arkayı çek',
     badge: 'ARKALI-ÖNLÜ SINAV YAPRAKLARI',
     title: 'Arkalı-Önlü (Çift Yüz Çevirme) — Nasıl Çekim Yapılmalı?',
     startConditionAnswer:
       'Kayda boş zeminle veya 1. yaprağın ÖN YÜZÜ masada hazırken başlayın. Her yaprağın önce ön yüzünü, ardından aynı yerde ters çevirerek arka yüzünü gösterin.',
+    liveQuickTips: [
+      'Önce yaprağın ÖN yüzünü çekip onaylayın ("Yaprak 1 • Ön").',
+      '"Çekim Alındı" uyarısı çıkınca telefonu rahatça bırakıp aynı kağıdı ters çevirin.',
+      'Ardından ARKA yüzü çekin ("Yaprak 1 • Arka") ve sıradaki yaprağa geçin.',
+    ],
     steps: [
       '1. yaprağın ÖN YÜZÜNÜ kadrajın ortasına tam sığacak biçimde koyun -> elinizi çekip ~1 saniye bekleyin (Yaprak 1 • Ön).',
       'Aynı kağıdı kaldırıp TERS ÇEVİREREK ARKA YÜZÜNÜ ortaya bırakın -> elinizi çekip ~1 saniye bekleyin (Yaprak 1 • Arka).',
