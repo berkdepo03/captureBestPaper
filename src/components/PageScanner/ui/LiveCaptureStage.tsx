@@ -696,11 +696,13 @@ export const LiveCaptureStage: React.FC<LiveCaptureStageProps> = ({
                         ? 'Çekim Alındı ✓'
                         : livePhase === 'bursting'
                           ? `Kare ${telemetry.liveBurstCount ?? 1}/${telemetry.liveBurstTotal ?? 3}`
-                          : framing?.marginColor === 'green'
-                            ? 'Yeşil Hazır'
-                            : autoCaptureEnabled
-                              ? 'Oto / Manuel'
-                              : 'Manuel Çek'}
+                          : livePhase === 'locking'
+                            ? 'Odaklanıyor...'
+                            : framing?.marginColor === 'green'
+                              ? 'Yeşil Hazır'
+                              : autoCaptureEnabled
+                                ? 'Oto / Manuel'
+                                : 'Manuel Çek'}
                     </div>
                     <div className="text-[11px] text-slate-300">
                       {livePhase === 'processing'
@@ -1161,14 +1163,16 @@ const LiveCameraAiOverlay: React.FC<LiveCameraAiOverlayProps> = ({
     livePhase === 'paused'
       ? 'Kamera duraklatıldı — Devam Et ile devam edebilirsiniz'
       : livePhase === 'bursting'
-        ? `Sabit tutun — kare alınıyor (${burstCount}/${burstTotal})...`
-        : livePhase === 'processing'
-          ? 'Çekim Alındı ✓ Telefonu hareket ettirebilirsiniz'
-          : livePhase === 'awaiting-next'
-            ? lastCaptureNotice ?? 'Onaylandı ✓ Yeni sınav kağıdını yerleştirin'
-            : !autoCaptureEnabled && framing?.isOptimal
-              ? 'Mükemmel hizalama! Alttaki çekim düğmesine basın'
-              : framing?.guidanceText ?? 'Sınav kağıdını kadraja yerleştirin';
+        ? `Sabit tutun — en net kare seçiliyor (${burstCount}/${burstTotal})...`
+        : livePhase === 'locking'
+          ? 'Odak netleşiyor — telefonu sabit tutun...'
+          : livePhase === 'processing'
+            ? 'Çekim Alındı ✓ Telefonu hareket ettirebilirsiniz'
+            : livePhase === 'awaiting-next'
+              ? lastCaptureNotice ?? 'Onaylandı ✓ Yeni sınav kağıdını yerleştirin'
+              : !autoCaptureEnabled && framing?.isOptimal
+                ? 'Mükemmel hizalama! Alttaki çekim düğmesine basın'
+                : framing?.guidanceText ?? 'Sınav kağıdını kadraja yerleştirin';
 
   const ptsString = corners
     ? corners.map((pt) => `${(pt.x * 100).toFixed(2)},${(pt.y * 100).toFixed(2)}`).join(' ')

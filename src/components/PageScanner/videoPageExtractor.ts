@@ -143,6 +143,9 @@ export class VideoPageExtractorEngine {
   private liveFraming: LiveFramingGuidance | null = null;
   private liveLockStartMs: number | null = null;
   private liveLockProgress = 0;
+  private liveLockStartQuad: PageQuad | null = null;
+  private liveLockFocusHistory: number[] = [];
+  private liveLockPeakFocus = 0;
   private liveBurstInFlight = false;
   private liveBurstCount = 0;
   private readonly liveBurstTotal = 3;
@@ -517,6 +520,9 @@ export class VideoPageExtractorEngine {
     this.liveFraming = evaluateLiveFramingGuidance(null, 0, 0);
     this.liveLockStartMs = null;
     this.liveLockProgress = 0;
+    this.liveLockStartQuad = null;
+    this.liveLockFocusHistory = [];
+    this.liveLockPeakFocus = 0;
     this.liveBurstInFlight = false;
     this.liveBurstCount = 0;
     this.liveFrozenPreviewUrl = null;
@@ -657,6 +663,9 @@ export class VideoPageExtractorEngine {
       // Onay ('Tamam') veya 'Yeniden Çek' sonrası kısa yerleşim beklemesi
       if (nowMs < this.liveCooldownUntilMs) {
         this.liveLockStartMs = null;
+        this.liveLockStartQuad = null;
+        this.liveLockFocusHistory = [];
+        this.liveLockPeakFocus = 0;
         this.liveLockProgress = 0;
         this.emitTelemetry();
         return;
@@ -708,27 +717,102 @@ export class VideoPageExtractorEngine {
         return;
       }
 
-      // Yeşil Mükemmel Kadraj Kilidi -> Kamera otomatik odağının oturması için 420 ms sıkı durağanlık sonrası 3-kare seri çekim!
-      const isSteady = meanDiff <= 3.0 && coreRatio <= 0.06;
+      // Yeşil Mükemmel Kadraj Kilidi -> Mobil kamera otomatik odağının (CAF) tam oturması için
+      // 1050 ms sıkı durağanlık + odak kararlılığı (AF convergence) + köşe kayma koruması sonrası 3-kare seri çekim!
+      const LIVE_LOCK_BASE_MS = 1050;
+      const LIVE_LOCK_AF_MAX_MS = 1650;
+      const isSteady = meanDiff <= 2.6 && coreRatio <= 0.05;
+      let quadDrifted = false;
+      if (activeQuad && this.liveLockStartQuad) {
+        for (let ci = 0; ci < 4; ci++) {
+          const dx = Math.abs(activeQuad[ci]!.x - this.liveLockStartQuad[ci]!.x);
+          const dy = Math.abs(activeQuad[ci]!.y - this.liveLockStartQuad[ci]!.y);
+          if (dx > 0.026 || dy > 0.026) {
+            quadDrifted = true;
+            break;
+          }
+        }
+      }
+
       if (
         this.liveAutoCaptureEnabled &&
         this.liveFraming.isOptimal &&
+        Boolean(activeQuad) &&
         isSteady &&
+        !quadDrifted &&
         !this.workerBusy
       ) {
         this.livePhase = 'locking';
         if (this.liveLockStartMs === null) {
           this.liveLockStartMs = nowMs;
+          this.liveLockStartQuad = activeQuad;
+          this.liveLockFocusHistory = [];
+          this.liveLockPeakFocus = 0;
         }
-        this.liveLockProgress = Math.min(1, (nowMs - this.liveLockStartMs) / 420);
-        if (this.liveLockProgress >= 1) {
+
+        // Kağıt içi odak keskinliğinin oturmasını takip et (lens hala netleştiriyorsa erken çekimi tut)
+        const lockSpatial = computeSpatialQuadFocusScore(
+          sample.rgba,
+          sample.width,
+          sample.height,
+          activeQuad!
+        );
+        const curFocus =
+          lockSpatial.compositeScore > 0
+            ? lockSpatial.compositeScore * 100
+            : this.liveLastSharpness;
+        if (curFocus > 0) {
+          this.liveLockFocusHistory.push(curFocus);
+          if (this.liveLockFocusHistory.length > 5) {
+            this.liveLockFocusHistory.shift();
+          }
+          if (curFocus > this.liveLockPeakFocus) {
+            this.liveLockPeakFocus = curFocus;
+          } else if (
+            this.liveLockPeakFocus > 0 &&
+            curFocus < this.liveLockPeakFocus * 0.78 &&
+            nowMs - this.liveLockStartMs < LIVE_LOCK_AF_MAX_MS - 300
+          ) {
+            // Odak anlık bozulduysa (lens yeniden odaklanıyor) zamanlayıcıyı hafifçe geri çek
+            this.liveLockStartMs = Math.max(this.liveLockStartMs, nowMs - 450);
+          }
+        }
+
+        const elapsedMs = nowMs - this.liveLockStartMs;
+        let afStillSettling = false;
+        const fhLen = this.liveLockFocusHistory.length;
+        if (fhLen >= 3) {
+          const fLatest = this.liveLockFocusHistory[fhLen - 1]!;
+          const fPrev1 = this.liveLockFocusHistory[fhLen - 2]!;
+          const fPrev2 = this.liveLockFocusHistory[fhLen - 3]!;
+          const climbingFast = fPrev2 > 0 && fLatest > fPrev2 * 1.1;
+          const oscillating =
+            fPrev1 > 0 && Math.abs(fLatest - fPrev1) / fPrev1 > 0.14;
+          afStillSettling = climbingFast || oscillating;
+        }
+
+        if (elapsedMs < LIVE_LOCK_BASE_MS) {
+          this.liveLockProgress = Math.min(0.92, (elapsedMs / LIVE_LOCK_BASE_MS) * 0.92);
+        } else if (afStillSettling && elapsedMs < LIVE_LOCK_AF_MAX_MS) {
+          // Odak hâlâ netleşiyorsa +600 ms'ye kadar bekleyip netliğin oturmasını sağla
+          this.liveLockProgress = Math.min(
+            0.96,
+            0.92 + ((elapsedMs - LIVE_LOCK_BASE_MS) / (LIVE_LOCK_AF_MAX_MS - LIVE_LOCK_BASE_MS)) * 0.04
+          );
+        } else {
           this.liveLockStartMs = null;
+          this.liveLockStartQuad = null;
+          this.liveLockFocusHistory = [];
+          this.liveLockPeakFocus = 0;
           this.liveLockProgress = 1;
           void this.executeLiveBurstCapture(videoEl, false);
         }
       } else {
         this.livePhase = 'searching';
         this.liveLockStartMs = null;
+        this.liveLockStartQuad = null;
+        this.liveLockFocusHistory = [];
+        this.liveLockPeakFocus = 0;
         this.liveLockProgress = 0;
       }
 
@@ -816,8 +900,9 @@ export class VideoPageExtractorEngine {
     const cw = Math.max(64, Math.round(vw * capScale));
     const ch = Math.max(64, Math.round(vh * capScale));
     const totalBurst = this.liveBurstTotal;
+    const maxBurstSlots = totalBurst + 1; // +1 opsiyonel geç-odak (late-AF) doğrulama karesi
 
-    while (this.burstCanvases.length < totalBurst) {
+    while (this.burstCanvases.length < maxBurstSlots) {
       this.burstCanvases.push(document.createElement('canvas'));
     }
 
@@ -833,17 +918,22 @@ export class VideoPageExtractorEngine {
     stripCanvas.height = STRIP_H * 3;
     const stripCtx = stripCanvas.getContext('2d', { willReadFrequently: true });
 
-    let bestMeta: {
+    interface LiveBurstCandidateMeta {
       canvasIdx: number;
       sharpnessScore: number;
       sourceTimestampSec: number;
       sampleCoarse: Float32Array;
       qualityScore: number;
+      motionPenalty: number;
       quadInkMap48?: number[];
-    } | null = null;
+    }
+    const burstState: { bestMeta: LiveBurstCandidateMeta | null } = {
+      bestMeta: null,
+    };
 
     let prevBurstCoarse: Float32Array | null = null;
     let steadyBurstFrames = 0;
+    const frameSharpnessScores: number[] = [];
 
     try {
       const fallbackQuad: PageQuad = this.liveSmoothedQuad ?? [
@@ -853,107 +943,142 @@ export class VideoPageExtractorEngine {
         { x: 0.06, y: 0.94 },
       ];
 
-      for (let i = 0; i < totalBurst; i++) {
-        if (!this.liveRunning && !forceManual) break;
-        const bCanvas = this.burstCanvases[i]!;
+      // Manuel deklanşöre dokunulduğunda oluşan kısa parmak darbesi titreşiminin sönmesi için 160 ms bekle:
+      if (forceManual) {
+        await new Promise<void>((r) => globalThis.setTimeout(r, 160));
+      }
+
+      const captureAndScoreSlot = (slotIdx: number): number => {
+        const bCanvas = this.burstCanvases[slotIdx]!;
         if (bCanvas.width !== cw || bCanvas.height !== ch) {
           bCanvas.width = cw;
           bCanvas.height = ch;
         }
         const bCtx = bCanvas.getContext('2d', { willReadFrequently: true });
-        if (bCtx) {
-          // 1) Anlık donanım GPU tam-çözünürlük yakalama (~2 ms)
-          bCtx.drawImage(videoEl, 0, 0, cw, ch);
-          // 2) Gerçek 1:1 doğal piksel şerit netliği (üst/orta/alt yazı kenar keskinliği) + 480px el/hareket ölçümü
-          let nativeSharpScore = 0;
-          if (gpuStripCtx && stripCtx) {
-            const okStrip = drawNativeQuadStrips(
-              gpuStripCtx,
-              bCanvas,
-              0,
-              fallbackQuad,
-              STRIP_W,
-              STRIP_H
-            );
-            if (okStrip) {
-              stripCtx.drawImage(gpuStripCanvas, 0, 0);
-              const sImg = stripCtx.getImageData(0, 0, STRIP_W, STRIP_H * 3);
-              const nSp = computeNativeQuadStripsFocusScore(sImg.data, STRIP_W, STRIP_H);
-              if (nSp.compositeScore > 0) {
-                nativeSharpScore =
-                  (nSp.topScore * 0.45 + nSp.botScore * 0.30 + nSp.midScore * 0.25) * 100;
-              }
-            }
-          }
-          const sample = this.sampleAnalysisFrame(bCanvas, cw, ch, 480);
-          if (sample) {
-            const curCoarse = computeCoarseGrid32x24(sample.gray, sample.width, sample.height);
-            let motionPenalty = 1.0;
-            if (prevBurstCoarse) {
-              const bm = computeCoarseMotionMetrics(curCoarse, prevBurstCoarse);
-              if (bm.coarseMeanDiff > 4.2 || bm.coarseCoreActiveRatio > 0.09) {
-                motionPenalty = 0.35;
-              } else {
-                steadyBurstFrames++;
-              }
-            } else {
-              steadyBurstFrames++;
-            }
-            prevBurstCoarse = curCoarse;
+        if (!bCtx) return 0;
 
-            const suit = evaluateFrameSuitability(
-              sample.rgba,
-              sample.width,
-              sample.height,
-              fallbackQuad,
-              24
-            );
-            let sharpScore = nativeSharpScore;
-            if (sharpScore <= 0) {
-              const spatial = computeSpatialQuadFocusScore(
-                sample.rgba,
-                sample.width,
-                sample.height,
-                fallbackQuad
-              );
-              sharpScore =
-                spatial.compositeScore > 0
-                  ? spatial.topScore * 0.45 + spatial.botScore * 0.30 + spatial.midScore * 0.25
-                  : computeLaplacianVariance(sample.gray, sample.width, sample.height);
-            }
-            const qual =
-              sharpScore *
-              suit.handPenalty *
-              motionPenalty *
-              (suit.isSeverelyClipped ? 0.1 : 1.0);
-
-            if (!bestMeta || qual > bestMeta.qualityScore) {
-              bestMeta = {
-                canvasIdx: i,
-                sharpnessScore: sharpScore,
-                sourceTimestampSec: Math.round((Date.now() % 1000000) / 10) / 100,
-                sampleCoarse: curCoarse,
-                qualityScore: qual,
-                quadInkMap48: computeQuadInkMap48FromSample(
-                  sample.gray,
-                  sample.width,
-                  sample.height,
-                  fallbackQuad
-                ),
-              };
+        // 1) Anlık donanım GPU tam-çözünürlük yakalama (~2 ms)
+        bCtx.drawImage(videoEl, 0, 0, cw, ch);
+        // 2) Gerçek 1:1 doğal piksel şerit netliği (üst/orta/alt yazı kenar keskinliği) + 480px el/hareket ölçümü
+        let nativeSharpScore = 0;
+        if (gpuStripCtx && stripCtx) {
+          const okStrip = drawNativeQuadStrips(
+            gpuStripCtx,
+            bCanvas,
+            0,
+            fallbackQuad,
+            STRIP_W,
+            STRIP_H
+          );
+          if (okStrip) {
+            stripCtx.drawImage(gpuStripCanvas, 0, 0);
+            const sImg = stripCtx.getImageData(0, 0, STRIP_W, STRIP_H * 3);
+            const nSp = computeNativeQuadStripsFocusScore(sImg.data, STRIP_W, STRIP_H);
+            if (nSp.compositeScore > 0) {
+              nativeSharpScore =
+                (nSp.topScore * 0.45 + nSp.botScore * 0.30 + nSp.midScore * 0.25) * 100;
             }
           }
         }
+        const sample = this.sampleAnalysisFrame(bCanvas, cw, ch, 480);
+        if (!sample) return 0;
+
+        const curCoarse = computeCoarseGrid32x24(sample.gray, sample.width, sample.height);
+        let motionPenalty = 1.0;
+        if (prevBurstCoarse) {
+          const bm = computeCoarseMotionMetrics(curCoarse, prevBurstCoarse);
+          if (bm.coarseMeanDiff > 3.5 || bm.coarseCoreActiveRatio > 0.075) {
+            motionPenalty = 0.35;
+          } else {
+            steadyBurstFrames++;
+          }
+        } else {
+          steadyBurstFrames++;
+        }
+        prevBurstCoarse = curCoarse;
+
+        const suit = evaluateFrameSuitability(
+          sample.rgba,
+          sample.width,
+          sample.height,
+          fallbackQuad,
+          24
+        );
+        let sharpScore = nativeSharpScore;
+        if (sharpScore <= 0) {
+          const spatial = computeSpatialQuadFocusScore(
+            sample.rgba,
+            sample.width,
+            sample.height,
+            fallbackQuad
+          );
+          sharpScore =
+            spatial.compositeScore > 0
+              ? spatial.topScore * 0.45 + spatial.botScore * 0.30 + spatial.midScore * 0.25
+              : computeLaplacianVariance(sample.gray, sample.width, sample.height);
+        }
+        const qual =
+          sharpScore *
+          suit.handPenalty *
+          motionPenalty *
+          (suit.isSeverelyClipped ? 0.1 : 1.0);
+
+        if (!burstState.bestMeta || qual > burstState.bestMeta.qualityScore) {
+          burstState.bestMeta = {
+            canvasIdx: slotIdx,
+            sharpnessScore: sharpScore,
+            sourceTimestampSec: Math.round((Date.now() % 1000000) / 10) / 100,
+            sampleCoarse: curCoarse,
+            qualityScore: qual,
+            motionPenalty,
+            quadInkMap48: computeQuadInkMap48FromSample(
+              sample.gray,
+              sample.width,
+              sample.height,
+              fallbackQuad
+            ),
+          };
+        }
+        return sharpScore;
+      };
+
+      const interBurstDelayMs = forceManual ? 240 : 360;
+      for (let i = 0; i < totalBurst; i++) {
+        if (!this.liveRunning && !forceManual) break;
+        const sc = captureAndScoreSlot(i);
+        frameSharpnessScores.push(sc);
         this.liveBurstCount = i + 1;
         this.emitTelemetry();
         if (i < totalBurst - 1) {
-          await new Promise<void>((r) => globalThis.setTimeout(r, 180));
+          await new Promise<void>((r) => globalThis.setTimeout(r, interBurstDelayMs));
         }
       }
 
-      // Otomatik çekim sırasında telefon şiddetli sallandıysa (tüm kareler hareketliyse) bulanık çekim üretmeden iptal et!
-      if (!bestMeta || (!forceManual && steadyBurstFrames < 2)) {
+      // Geç-odak (Late-AF) Koruması: 3. kare 1. kareden >%18 daha keskin çıktıysa lens tam o anda netleşmiştir;
+      // 260 ms sonra 1 ek doğrulama karesi alıp odak tepe noktasını kaçırmayı önle!
+      if (
+        !forceManual &&
+        this.liveRunning &&
+        frameSharpnessScores.length >= totalBurst &&
+        frameSharpnessScores[0]! > 0 &&
+        frameSharpnessScores[totalBurst - 1]! > frameSharpnessScores[0]! * 1.18
+      ) {
+        await new Promise<void>((r) => globalThis.setTimeout(r, 260));
+        if (this.liveRunning) {
+          captureAndScoreSlot(totalBurst);
+        }
+      }
+
+      const bestMeta = burstState.bestMeta;
+      // Otomatik çekim sırasında telefon sallandıysa veya kazanan kare hareketliyse bulanık çekim üretmeden iptal et!
+      if (
+        !bestMeta ||
+        (!forceManual && (steadyBurstFrames < 2 || bestMeta.motionPenalty < 1.0))
+      ) {
         this.livePhase = this.liveRunning ? 'searching' : 'idle';
+        if (!forceManual) {
+          this.liveLastCaptureNotice = 'Hareket algılandı — net çekim için telefonu sabit tutun';
+        }
         this.emitTelemetry();
         return false;
       }
@@ -1059,6 +1184,9 @@ export class VideoPageExtractorEngine {
       this.liveBurstInFlight = false;
       this.workerBusy = false;
       this.liveLockStartMs = null;
+      this.liveLockStartQuad = null;
+      this.liveLockFocusHistory = [];
+      this.liveLockPeakFocus = 0;
       this.liveLockProgress = 0;
       this.liveFrozenPreviewUrl = null;
       this.emitTelemetry();
@@ -1180,6 +1308,9 @@ export class VideoPageExtractorEngine {
     this.liveFraming = null;
     this.liveLockStartMs = null;
     this.liveLockProgress = 0;
+    this.liveLockStartQuad = null;
+    this.liveLockFocusHistory = [];
+    this.liveLockPeakFocus = 0;
     this.liveBurstInFlight = false;
     this.liveCameraCapabilities = null;
     if (this.liveLoopRafId !== null) {
