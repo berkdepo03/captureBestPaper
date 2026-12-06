@@ -223,6 +223,7 @@ export interface WorkerProcessRequest {
   overrideCornersNormalized?: PageQuad;
   skipAutoDeskew?: boolean;
   additionalRotation?: OrientationAngle;
+  manualAllowSoftGuards?: boolean;
   fastLiveMode?: boolean;
   maxOutputLongEdge?: number;
   liveHintCorners?: PageQuad;

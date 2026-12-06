@@ -369,7 +369,7 @@ export const LiveCaptureStage: React.FC<LiveCaptureStageProps> = ({
       } catch {
         // Titreşim desteklenmiyorsa yoksay
       }
-      const tId = globalThis.setTimeout(() => setShutterFlash(false), 180);
+      const tId = globalThis.setTimeout(() => setShutterFlash(false), 110);
       return () => globalThis.clearTimeout(tId);
     }
     return undefined;
@@ -1461,9 +1461,9 @@ const LiveCameraAiOverlay: React.FC<LiveCameraAiOverlayProps> = ({
         </div>
       )}
 
-      {/* Deklanşör Flaş Efekti */}
+      {/* Deklanşör Flaş Efekti (Donmuş karenin üstünde ama yeşil onay kartının ALTINDA kalır!) */}
       {shutterFlash && (
-        <div className="absolute inset-0 z-30 bg-white pointer-events-none transition-opacity duration-150 opacity-75" />
+        <div className="absolute inset-0 z-[15] bg-white pointer-events-none transition-opacity duration-100 opacity-65" />
       )}
     </>
   );

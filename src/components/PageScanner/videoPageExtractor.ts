@@ -134,10 +134,10 @@ export class VideoPageExtractorEngine {
   private liveHasDocCache = false;
 
   private livePaused = false;
+  private liveAiModelsLoaded = false;
   private livePhase: LiveCapturePhase = 'idle';
   private liveCornerDetectInFlight = false;
   private liveLastAiCornerMs = 0;
-  private liveLastAiResponseMs = 0;
   private liveLastIdleTelemetryPhase: LiveCapturePhase | null = null;
   private liveSmoothedQuad: PageQuad | null = null;
   private liveFraming: LiveFramingGuidance | null = null;
@@ -342,6 +342,8 @@ export class VideoPageExtractorEngine {
             ? 'Tek Çekirdekli WASM SIMD (Iframe Uyumlu)'
             : 'Saf Geometrik Kontur Modu';
 
+    this.liveAiModelsLoaded = Boolean(workerStatus.cornerModelLoaded);
+
     this.callbacks.onModelStatusUpdated({
       ready: true,
       loading: false,
@@ -384,8 +386,17 @@ export class VideoPageExtractorEngine {
       {
         video: {
           facingMode: { ideal: 'environment' },
-          width: { ideal: 1920, max: 2560 },
-          height: { ideal: 1080, max: 2560 },
+          width: { ideal: 2560, min: 1280 },
+          height: { ideal: 1440, min: 720 },
+          frameRate: { ideal: 30 },
+        },
+        audio: false,
+      },
+      {
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1920, min: 1280 },
+          height: { ideal: 1080, min: 720 },
           frameRate: { ideal: 30 },
         },
         audio: false,
@@ -501,7 +512,6 @@ export class VideoPageExtractorEngine {
     this.livePhase = 'searching';
     this.liveCornerDetectInFlight = false;
     this.liveLastAiCornerMs = 0;
-    this.liveLastAiResponseMs = 0;
     this.liveLastIdleTelemetryPhase = null;
     this.liveSmoothedQuad = null;
     this.liveFraming = evaluateLiveFramingGuidance(null, 0, 0);
@@ -574,8 +584,8 @@ export class VideoPageExtractorEngine {
 
       this.liveLastIdleTelemetryPhase = null;
 
-      // KRİTİK: İki aşamalı GPU->CPU 320px en-boy oranı korumalı örnekleyici (~100x daha az bant genişliği!)
-      const sample = this.sampleAnalysisFrame(videoEl, undefined, undefined, 320);
+      // KRİTİK: İki aşamalı GPU->CPU 384px en-boy oranı korumalı örnekleyici (~50x daha az bant genişliği, yüksek kenar doğruluğu!)
+      const sample = this.sampleAnalysisFrame(videoEl, undefined, undefined, 384);
       if (!sample) return;
 
       const curCoarse = computeCoarseGrid32x24(sample.gray, sample.width, sample.height);
@@ -591,8 +601,8 @@ export class VideoPageExtractorEngine {
       this.liveLastMotionRatio = coreRatio;
       this.liveLastSharpness = computeLaplacianVariance(sample.gray, sample.width, sample.height);
 
-      // Asenkron Hızlı AI Köşe Tespiti (256x256 DocAligner Worker — 960x960 YOLO gecikmesi olmadan akıcı takip!)
-      if (!this.liveCornerDetectInFlight && !this.workerBusy && nowMs - this.liveLastAiCornerMs >= 180) {
+      // Asenkron YOLO11-Çapalı Hibrit AI Köşe Tespiti (masa/zemin taşmasını engeller, akıcı takip sağlar)
+      if (!this.liveCornerDetectInFlight && !this.workerBusy && nowMs - this.liveLastAiCornerMs >= 200) {
         this.liveCornerDetectInFlight = true;
         this.liveLastAiCornerMs = nowMs;
         const copy = new Uint8ClampedArray(sample.rgba);
@@ -600,7 +610,6 @@ export class VideoPageExtractorEngine {
           .detectCornersOnly(copy.buffer as ArrayBuffer, sample.width, sample.height)
           .then((det) => {
             if (!this.liveRunning || this.livePendingReviewPageId) return;
-            this.liveLastAiResponseMs = performance.now();
             this.updateLiveQuadCache(det.hasDocument, det.cornersNormalized);
           })
           .catch(() => {
@@ -611,11 +620,9 @@ export class VideoPageExtractorEngine {
           });
       }
 
-      // Ana iş parçacığını yormamak için geometrik yedeği yalnızca worker meşgul DEĞİLSE ve AI yanıtı gecikmişse çalıştır
-      if (
-        !this.liveCornerDetectInFlight &&
-        (!this.liveSmoothedQuad || nowMs - this.liveLastAiResponseMs > 950)
-      ) {
+      // KRİTİK: ONNX AI modelleri (YOLO11 + DocAligner) yüklüyse ana iş parçacığında geometrik yedeği ASLA çalıştırma!
+      // Aksi hâlde AI "kağıt yok" dediğinde geometrik yedek boş beyaz masa/çarşafı sahte mavi kağıt olarak boyar!
+      if (!this.liveAiModelsLoaded && !this.liveCornerDetectInFlight) {
         const previewGeo = detectCornersGeometricFallback(
           sample.rgba,
           sample.width,
@@ -623,7 +630,7 @@ export class VideoPageExtractorEngine {
         );
         if (previewGeo.hasDocument) {
           this.updateLiveQuadCache(true, previewGeo.cornersNormalized);
-        } else if (nowMs - this.liveLastAiResponseMs > 950) {
+        } else {
           this.updateLiveQuadCache(false, null);
         }
       }
@@ -701,8 +708,8 @@ export class VideoPageExtractorEngine {
         return;
       }
 
-      // Yeşil Mükemmel Kadraj Kilidi -> Otomatik çekim açıksa 300 ms sabit durunca hızlı 3-kare seri çekim + anlık donma!
-      const isSteady = meanDiff <= 3.6 && coreRatio <= 0.085;
+      // Yeşil Mükemmel Kadraj Kilidi -> Kamera otomatik odağının oturması için 420 ms sıkı durağanlık sonrası 3-kare seri çekim!
+      const isSteady = meanDiff <= 3.0 && coreRatio <= 0.06;
       if (
         this.liveAutoCaptureEnabled &&
         this.liveFraming.isOptimal &&
@@ -713,7 +720,7 @@ export class VideoPageExtractorEngine {
         if (this.liveLockStartMs === null) {
           this.liveLockStartMs = nowMs;
         }
-        this.liveLockProgress = Math.min(1, (nowMs - this.liveLockStartMs) / 300);
+        this.liveLockProgress = Math.min(1, (nowMs - this.liveLockStartMs) / 420);
         if (this.liveLockProgress >= 1) {
           this.liveLockStartMs = null;
           this.liveLockProgress = 1;
@@ -804,7 +811,7 @@ export class VideoPageExtractorEngine {
 
     const vw = videoEl.videoWidth;
     const vh = videoEl.videoHeight;
-    const maxLiveEdge = 2560;
+    const maxLiveEdge = PAGE_SCANNER_CONFIG.image.maxSourceCaptureEdgePx;
     const capScale = Math.min(1, maxLiveEdge / Math.max(1, Math.max(vw, vh)));
     const cw = Math.max(64, Math.round(vw * capScale));
     const ch = Math.max(64, Math.round(vh * capScale));
@@ -814,6 +821,18 @@ export class VideoPageExtractorEngine {
       this.burstCanvases.push(document.createElement('canvas'));
     }
 
+    // 1:1 doğal çözünürlüklü üst/orta/alt GPU odak şeritleri (480px bulanıklık körlüğünü %100 önler, sadece ~5 ms sürer!)
+    const STRIP_W = 720;
+    const STRIP_H = 150;
+    const gpuStripCanvas = document.createElement('canvas');
+    gpuStripCanvas.width = STRIP_W;
+    gpuStripCanvas.height = STRIP_H * 3;
+    const gpuStripCtx = gpuStripCanvas.getContext('2d', { alpha: false });
+    const stripCanvas = document.createElement('canvas');
+    stripCanvas.width = STRIP_W;
+    stripCanvas.height = STRIP_H * 3;
+    const stripCtx = stripCanvas.getContext('2d', { willReadFrequently: true });
+
     let bestMeta: {
       canvasIdx: number;
       sharpnessScore: number;
@@ -822,6 +841,9 @@ export class VideoPageExtractorEngine {
       qualityScore: number;
       quadInkMap48?: number[];
     } | null = null;
+
+    let prevBurstCoarse: Float32Array | null = null;
+    let steadyBurstFrames = 0;
 
     try {
       const fallbackQuad: PageQuad = this.liveSmoothedQuad ?? [
@@ -840,17 +862,45 @@ export class VideoPageExtractorEngine {
         }
         const bCtx = bCanvas.getContext('2d', { willReadFrequently: true });
         if (bCtx) {
-          // 1) Anlık donanım GPU yakalama (~2 ms — seri çekimde ağır 33 MB getImageData YAPILMAZ!)
+          // 1) Anlık donanım GPU tam-çözünürlük yakalama (~2 ms)
           bCtx.drawImage(videoEl, 0, 0, cw, ch);
-          // 2) 480px küçültülmüş örnek üzerinde hızlı üst/orta/alt keskinlik + el değerlendirmesi (~3 ms)
+          // 2) Gerçek 1:1 doğal piksel şerit netliği (üst/orta/alt yazı kenar keskinliği) + 480px el/hareket ölçümü
+          let nativeSharpScore = 0;
+          if (gpuStripCtx && stripCtx) {
+            const okStrip = drawNativeQuadStrips(
+              gpuStripCtx,
+              bCanvas,
+              0,
+              fallbackQuad,
+              STRIP_W,
+              STRIP_H
+            );
+            if (okStrip) {
+              stripCtx.drawImage(gpuStripCanvas, 0, 0);
+              const sImg = stripCtx.getImageData(0, 0, STRIP_W, STRIP_H * 3);
+              const nSp = computeNativeQuadStripsFocusScore(sImg.data, STRIP_W, STRIP_H);
+              if (nSp.compositeScore > 0) {
+                nativeSharpScore =
+                  (nSp.topScore * 0.45 + nSp.botScore * 0.30 + nSp.midScore * 0.25) * 100;
+              }
+            }
+          }
           const sample = this.sampleAnalysisFrame(bCanvas, cw, ch, 480);
           if (sample) {
-            const spatial = computeSpatialQuadFocusScore(
-              sample.rgba,
-              sample.width,
-              sample.height,
-              fallbackQuad
-            );
+            const curCoarse = computeCoarseGrid32x24(sample.gray, sample.width, sample.height);
+            let motionPenalty = 1.0;
+            if (prevBurstCoarse) {
+              const bm = computeCoarseMotionMetrics(curCoarse, prevBurstCoarse);
+              if (bm.coarseMeanDiff > 4.2 || bm.coarseCoreActiveRatio > 0.09) {
+                motionPenalty = 0.35;
+              } else {
+                steadyBurstFrames++;
+              }
+            } else {
+              steadyBurstFrames++;
+            }
+            prevBurstCoarse = curCoarse;
+
             const suit = evaluateFrameSuitability(
               sample.rgba,
               sample.width,
@@ -858,18 +908,31 @@ export class VideoPageExtractorEngine {
               fallbackQuad,
               24
             );
-            const sharpScore =
-              spatial.compositeScore > 0
-                ? spatial.topScore * 0.45 + spatial.botScore * 0.30 + spatial.midScore * 0.25
-                : computeLaplacianVariance(sample.gray, sample.width, sample.height);
-            const qual = sharpScore * suit.handPenalty * (suit.isSeverelyClipped ? 0.1 : 1.0);
+            let sharpScore = nativeSharpScore;
+            if (sharpScore <= 0) {
+              const spatial = computeSpatialQuadFocusScore(
+                sample.rgba,
+                sample.width,
+                sample.height,
+                fallbackQuad
+              );
+              sharpScore =
+                spatial.compositeScore > 0
+                  ? spatial.topScore * 0.45 + spatial.botScore * 0.30 + spatial.midScore * 0.25
+                  : computeLaplacianVariance(sample.gray, sample.width, sample.height);
+            }
+            const qual =
+              sharpScore *
+              suit.handPenalty *
+              motionPenalty *
+              (suit.isSeverelyClipped ? 0.1 : 1.0);
 
             if (!bestMeta || qual > bestMeta.qualityScore) {
               bestMeta = {
                 canvasIdx: i,
                 sharpnessScore: sharpScore,
                 sourceTimestampSec: Math.round((Date.now() % 1000000) / 10) / 100,
-                sampleCoarse: computeCoarseGrid32x24(sample.gray, sample.width, sample.height),
+                sampleCoarse: curCoarse,
                 qualityScore: qual,
                 quadInkMap48: computeQuadInkMap48FromSample(
                   sample.gray,
@@ -884,11 +947,12 @@ export class VideoPageExtractorEngine {
         this.liveBurstCount = i + 1;
         this.emitTelemetry();
         if (i < totalBurst - 1) {
-          await new Promise<void>((r) => globalThis.setTimeout(r, 110));
+          await new Promise<void>((r) => globalThis.setTimeout(r, 180));
         }
       }
 
-      if (!bestMeta) {
+      // Otomatik çekim sırasında telefon şiddetli sallandıysa (tüm kareler hareketliyse) bulanık çekim üretmeden iptal et!
+      if (!bestMeta || (!forceManual && steadyBurstFrames < 2)) {
         this.livePhase = this.liveRunning ? 'searching' : 'idle';
         this.emitTelemetry();
         return false;
@@ -933,42 +997,16 @@ export class VideoPageExtractorEngine {
 
       const prevCount = this.pages.length;
       const prevDup = this.skippedDuplicateCount;
-      const manualBackupRgba = forceManual ? new Uint8ClampedArray(bestCandidate.rgba) : null;
-      let ok = await this.handleCandidateCapture(bestCandidate, {
+      // KRİTİK: Asla [0.04..0.96] ham kamera karesine düşme!
+      // Her zaman tam YOLO11 + ROI DocAligner kağıt ayıklaması çalışır; manuel deklanşörde yalnızca
+      // video-geçiş sert filtreleri (manualAllowSoftGuards) esnetilir, kağıt gövdesi ve 4 köşe kesimi korunur!
+      const ok = await this.handleCandidateCapture(bestCandidate, {
         forceManualCapture: forceManual,
         sawEmptySceneTransition: !this.lastCapturedSampleCoarse,
         qualityScore: bestCandidate.qualityScore,
-        fastLiveMode: true,
-        maxOutputLongEdge: 2200,
-        liveHintCorners: this.liveSmoothedQuad ?? undefined,
+        manualAllowSoftGuards: forceManual,
         preEncodedOrigBlobPromise: origBlobPromise,
       });
-
-      // Kullanıcı manuel deklanşöre bastıysa ve yapay zeka zeminden emin olamadığı için reddettiyse,
-      // o anki mavi dörtgeni (veya tam kadrajı) kullanarak yine de işleyip tam ekran onay ekranını aç!
-      if (!ok && forceManual && manualBackupRgba) {
-        const manualQuad: PageQuad = this.liveSmoothedQuad ?? [
-          { x: 0.04, y: 0.04 },
-          { x: 0.96, y: 0.04 },
-          { x: 0.96, y: 0.96 },
-          { x: 0.04, y: 0.96 },
-        ];
-        ok = await this.handleCandidateCapture(
-          {
-            ...bestCandidate,
-            rgba: manualBackupRgba,
-          },
-          {
-            forceManualCapture: true,
-            sawEmptySceneTransition: true,
-            qualityScore: bestCandidate.qualityScore,
-            overrideCornersNormalized: manualQuad,
-            fastLiveMode: true,
-            maxOutputLongEdge: 2200,
-            preEncodedOrigBlobPromise: origBlobPromise,
-          }
-        );
-      }
 
       if (ok && this.pages.length > prevCount) {
         const added = this.pages[this.pages.length - 1]!;
@@ -1014,6 +1052,10 @@ export class VideoPageExtractorEngine {
       this.emitTelemetry();
       return false;
     } finally {
+      gpuStripCanvas.width = 0;
+      gpuStripCanvas.height = 0;
+      stripCanvas.width = 0;
+      stripCanvas.height = 0;
       this.liveBurstInFlight = false;
       this.workerBusy = false;
       this.liveLockStartMs = null;
@@ -2825,6 +2867,7 @@ export class VideoPageExtractorEngine {
       sawEmptySceneTransition: boolean;
       qualityScore: number;
       overrideCornersNormalized?: PageQuad;
+      manualAllowSoftGuards?: boolean;
       fastLiveMode?: boolean;
       maxOutputLongEdge?: number;
       liveHintCorners?: PageQuad;
@@ -2853,6 +2896,7 @@ export class VideoPageExtractorEngine {
       autoOrientation: this.settings.autoOrientation,
       outwardMarginRatio,
       overrideCornersNormalized: opts.overrideCornersNormalized,
+      manualAllowSoftGuards: opts.manualAllowSoftGuards,
       fastLiveMode: opts.fastLiveMode,
       maxOutputLongEdge: opts.maxOutputLongEdge,
       liveHintCorners: opts.liveHintCorners,

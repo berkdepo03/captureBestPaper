@@ -22,7 +22,7 @@ import {
   warpPerspectiveRgba,
 } from './visionPipeline';
 
-export const WORKER_PIPELINE_REVISION = '2026.12.06-v36-live-fast';
+export const WORKER_PIPELINE_REVISION = '2026.12.06-v37-stable-yolo-anchored';
 
 export interface WorkerInitStatus {
   executionProvider: 'webgpu' | 'wasm-mt' | 'wasm-st' | 'geometric-only';
@@ -2279,10 +2279,36 @@ async function detectDocumentCascade(srcRgba, width, height) {
     };
   }
 
+  function countFrameFlushEdges(quad) {
+    if (!quad) return 4;
+    let cnt = 0;
+    if (Math.min(quad[0].x, quad[3].x) <= 0.022) cnt++;
+    if (Math.max(quad[1].x, quad[2].x) >= 0.978) cnt++;
+    if (Math.min(quad[0].y, quad[1].y) <= 0.022) cnt++;
+    if (Math.max(quad[2].y, quad[3].y) >= 0.978) cnt++;
+    return cnt;
+  }
+
   // DURUM 1: YOLO11 tam bir belge kutusu buldu -> Önce geniş ROI içinde DocAligner BGR ile gerçek 4 köşeyi bul!
   // KRİTİK: DocAligner'ın bulduğu gerçek 4 perspektif köşesini eksenel tightenQuadToPaperBody ile ASLA kesme!
+  // Ek koruma: YOLO11 boş beyaz çarşafı/masayı (3+ kenara sıfır yapışık VE yazısız fineStrokeDensity < 0.0032)
+  // sahte belge sanarsa doğrudan reddet!
   if (yoloRes && yoloRes.status === "VALID" && yoloRes.bbox) {
     const rawB = yoloRes.bbox;
+    const rawBQuad = [
+      { x: rawB.x1, y: rawB.y1 },
+      { x: rawB.x2, y: rawB.y1 },
+      { x: rawB.x2, y: rawB.y2 },
+      { x: rawB.x1, y: rawB.y2 }
+    ];
+    if (countFrameFlushEdges(rawBQuad) >= 3 && geo.fineStrokeDensity < 0.0032) {
+      return {
+        hasDocument: false,
+        cornersNormalized: emptyQuad,
+        confidence: 0,
+        detectorUsed: "onnx-yolo-obb"
+      };
+    }
     const rawBw = Math.max(0.1, rawB.x2 - rawB.x1);
     const rawBh = Math.max(0.1, rawB.y2 - rawB.y1);
     const roiBox = {
@@ -2416,6 +2442,8 @@ async function detectDocumentCascade(srcRgba, width, height) {
   }
 
   // DURUM 2: YOLO çalışmadı veya NO_DOC döndü
+  // KRİTİK: YOLO11 açıkça NO_DOC dediyse (ör. boş beyaz çarşaf / masa üstü), yalnızca gerçekten yazı/çizgi
+  // içeriği (fineStrokeDensity >= 0.0038) varsa ve dörtgen 3+ kamera sınırına yapışık boş zemin değilse kabul et!
   if (cornerSession) {
     try {
       const fullDoc = await detectWithDocAligner(srcRgba, width, height, null);
@@ -2426,13 +2454,15 @@ async function detectDocumentCascade(srcRgba, width, height) {
             ? quadAreaAndConvexity(geo.cornersNormalized).area
             : 0;
         const notShrunkInsideTable = geoFullArea2 <= 0 || qChk.area >= geoFullArea2 * 0.91;
-        const hasRealContentOrContrast = geo.fineStrokeDensity >= 0.003 || geo.contrastDelta >= 16;
+        const hasRealContentOrContrast = geo.fineStrokeDensity >= 0.0038 || geo.contrastDelta >= 16;
         const notEmptyFullFrame = qChk.area < 0.88 || hasRealContentOrContrast;
-        if (
-          notEmptyFullFrame &&
-          notShrunkInsideTable &&
-          (!yoloRes || (geo.hasDocument && fullDoc.confidence >= 0.18 && hasRealContentOrContrast))
-        ) {
+        const passesYoloNoDocGuard =
+          !yoloRes ||
+          (geo.hasDocument &&
+            fullDoc.confidence >= 0.18 &&
+            geo.fineStrokeDensity >= 0.0038 &&
+            countFrameFlushEdges(fullDoc.validQuad) < 3);
+        if (notEmptyFullFrame && notShrunkInsideTable && passesYoloNoDocGuard) {
           return {
             hasDocument: true,
             isAxisAlignedFallback: false,
@@ -2448,7 +2478,11 @@ async function detectDocumentCascade(srcRgba, width, height) {
   }
 
   if (yoloRes && (yoloRes.status === "NO_DOC" || yoloRes.status === "EDGE_SLIVER")) {
-    if (geo.hasDocument && (geo.contrastDelta >= 22 || geo.fineStrokeDensity >= 0.0038)) {
+    if (
+      geo.hasDocument &&
+      geo.fineStrokeDensity >= 0.0038 &&
+      countFrameFlushEdges(geo.cornersNormalized) < 3
+    ) {
       return {
         hasDocument: true,
         isAxisAlignedFallback: Boolean(geo.isModeBFallback),
@@ -3704,43 +3738,87 @@ function hasQuickPaperInterior(rgba, width, height, quad) {
   return tot > 0 && neutralBright / tot >= 0.48 && highChroma / tot <= 0.18 && darkCnt / tot <= 0.28;
 }
 
+let liveYoloAnchor = null;
+
+function quadToBbox(quad) {
+  return {
+    x1: Math.min(quad[0].x, quad[1].x, quad[2].x, quad[3].x),
+    y1: Math.min(quad[0].y, quad[1].y, quad[2].y, quad[3].y),
+    x2: Math.max(quad[0].x, quad[1].x, quad[2].x, quad[3].x),
+    y2: Math.max(quad[0].y, quad[1].y, quad[2].y, quad[3].y)
+  };
+}
+
 /**
- * Canlı Vizör Ultra-Hızlı Köşe İzleyici (~35-65 ms mobil WASM):
- * Her karede 960x960 YOLO11 çalıştırıp telefonu ağır çekime sokmaz; doğrudan 256x256 DocAligner
- * (+ 0.05 ms iç kağıt doğrulaması) kullanır, yalnızca model yoksa/bulamazsa hafif geometrik yedeğe düşer.
+ * Canlı Vizör YOLO11-Çapalı Hibrit Köşe İzleyici:
+ * - Boş zemin veya masa kenarına taşmayı %100 önlemek için YOLO11 belge kutusunu çapa (anchor) olarak kilitler.
+ * - Ara karelerde (<900 ms) yalnızca kilitli YOLO11 ROI kutusu içinde 256x256 DocAligner (~40 ms) çalıştırır ve
+ *   IoU >= 0.55 + kağıt gövdesi + kenar sıkılaştırması ile doğrular.
+ * - Kağıt hareket ettiğinde veya çapa süresi dolduğunda tam YOLO11+DocAligner kaskadıyla yeniden kilitlenir.
  */
 async function detectLiveViewfinderCorners(srcRgba, width, height) {
-  if (ortReady && cornerSession && cornerProfile !== "geometric-only" && cornerProfile !== "yolo-doc-v1") {
+  const now = Date.now();
+  const canUseCachedRoi =
+    Boolean(liveYoloAnchor && liveYoloAnchor.hasDoc && liveYoloAnchor.bbox) &&
+    now - liveYoloAnchor.timestampMs < 900 &&
+    ortReady &&
+    Boolean(cornerSession) &&
+    cornerProfile !== "geometric-only" &&
+    cornerProfile !== "yolo-doc-v1";
+
+  if (canUseCachedRoi) {
     try {
-      const doc = await detectWithDocAligner(srcRgba, width, height, null, "fast1");
-      if (doc && doc.validQuad && hasQuickPaperInterior(srcRgba, width, height, doc.validQuad)) {
+      const rawB = liveYoloAnchor.bbox;
+      const rawBw = Math.max(0.1, rawB.x2 - rawB.x1);
+      const rawBh = Math.max(0.1, rawB.y2 - rawB.y1);
+      const roiBox = {
+        x1: Math.max(0.0, rawB.x1 - rawBw * 0.13),
+        y1: Math.max(0.0, rawB.y1 - rawBh * 0.13),
+        x2: Math.min(1.0, rawB.x2 + rawBw * 0.13),
+        y2: Math.min(1.0, rawB.y2 + rawBh * 0.13)
+      };
+      const roiDoc = await detectWithDocAligner(srcRgba, width, height, roiBox, "fast2");
+      if (
+        roiDoc &&
+        roiDoc.validQuad &&
+        quadBboxIoU(roiDoc.validQuad, rawB) >= 0.55 &&
+        hasQuickPaperInterior(srcRgba, width, height, roiDoc.validQuad) &&
+        !isSourceClippedMidSlide(srcRgba, width, height, roiDoc.validQuad)
+      ) {
+        liveYoloAnchor = {
+          hasDoc: true,
+          bbox: quadToBbox(roiDoc.validQuad),
+          timestampMs: liveYoloAnchor.timestampMs
+        };
         return {
           hasDocument: true,
-          cornersNormalized: doc.validQuad,
-          confidence: doc.confidence,
+          cornersNormalized: roiDoc.validQuad,
+          confidence: roiDoc.confidence,
           detectorUsed: "onnx-docaligner"
         };
       }
-    } catch (_fastDocErr) {
-      // Geometrik yedeğe düş
+    } catch (_cachedRoiErr) {
+      // Tam kaskada düş
     }
+    // ROI içinde uyuşma bozulduysa çapayı sıfırla ve tam kaskadla yeniden doğrula
+    liveYoloAnchor = null;
   }
 
-  const geo = detectCornersGeometric(srcRgba, width, height);
-  if (geo && geo.hasDocument && !geo.isEdgeClipped && geo.cornersNormalized) {
-    return {
-      hasDocument: true,
-      cornersNormalized: geo.cornersNormalized,
-      confidence: geo.confidence,
-      detectorUsed: "geometric-fallback"
+  const fullDet = await detectDocumentCascade(srcRgba, width, height);
+  if (fullDet && fullDet.hasDocument && fullDet.cornersNormalized) {
+    liveYoloAnchor = {
+      hasDoc: true,
+      bbox: quadToBbox(fullDet.cornersNormalized),
+      timestampMs: now
+    };
+  } else {
+    liveYoloAnchor = {
+      hasDoc: false,
+      bbox: null,
+      timestampMs: now
     };
   }
-  return {
-    hasDocument: false,
-    cornersNormalized: null,
-    confidence: 0,
-    detectorUsed: "geometric-fallback"
-  };
+  return fullDet;
 }
 
 let workerSerialChain = Promise.resolve();
@@ -3760,6 +3838,7 @@ self.onmessage = function(ev) {
 async function handleWorkerMessage(msg) {
   if (msg.type === "INIT") {
     const p = msg.payload;
+    liveYoloAnchor = null;
     cornerProfile = p.cornerProfile || "docaligner-lcnet100";
     orientationConfidenceThreshold = p.orientationConfidenceThreshold || 0.84;
 
@@ -3862,6 +3941,8 @@ async function handleWorkerMessage(msg) {
 
   if (msg.type === "PROCESS_FRAME") {
     const req = msg.payload;
+    // Her gerçek çekim sonrasında canlı vizör ROI çapasını sıfırla ki sıradaki kağıt sıfırdan kilitlensin
+    liveYoloAnchor = null;
     try {
       const srcRgba = new Uint8ClampedArray(req.rgbaBuffer);
       const width = req.width;
@@ -3879,28 +3960,9 @@ async function handleWorkerMessage(msg) {
         cornerConfidence = 1.0;
         detectorUsed = cornerSession ? "onnx-docaligner" : yoloSession ? "onnx-yolo-obb" : "geometric-fallback";
       } else {
-        let det = null;
-        // Canlı mobil çekimde önce hızlı 256x256 DocAligner (+2x2 örnekleme) ile 960x960 YOLO gecikmesini (~2 sn) atla;
-        // yalnızca DocAligner kağıdı yakalayamazsa tam YOLO11+DocAligner kaskadına düş!
-        if (req.fastLiveMode && ortReady && cornerSession && cornerProfile !== "geometric-only" && cornerProfile !== "yolo-doc-v1") {
-          try {
-            const fastDoc = await detectWithDocAligner(srcRgba, width, height, null, "fast2");
-            if (fastDoc && fastDoc.validQuad && hasQuickPaperInterior(srcRgba, width, height, fastDoc.validQuad)) {
-              det = {
-                hasDocument: true,
-                isAxisAlignedFallback: false,
-                cornersNormalized: fastDoc.validQuad,
-                confidence: fastDoc.confidence,
-                detectorUsed: "onnx-docaligner"
-              };
-            }
-          } catch (_flErr) {
-            det = null;
-          }
-        }
-        if (!det) {
-          det = await detectDocumentCascade(srcRgba, width, height);
-        }
+        // HER ZAMAN tam yüksek hassasiyetli YOLO11 + ROI DocAligner + Kenar Kilidi kaskadını çalıştır!
+        // ("Çekim Alındı" donma ekranı sayesinde kullanıcı telefonu tutmak zorunda kalmadan %100 kesin ayıklama alır.)
+        const det = await detectDocumentCascade(srcRgba, width, height);
         hasDocument = det.hasDocument;
         rawDetectedCorners = det.cornersNormalized;
         allowAxisDeskew = Boolean(det.isAxisAlignedFallback);
@@ -3947,31 +4009,30 @@ async function handleWorkerMessage(msg) {
         return;
       }
 
-      // 1. Dinamik En-Boy Oranlı Perspektif Düzeltme:
-      // 4-köşe (DocAligner / PCA) dörtgenlerinde Moiré bağışıklı komşu-şerit mikro düzleştirme (±4.5°) çalışır;
-      // eksenel kutu yedeklerinde tam aralık düzleştirme çalışır.
+      // 1. Tam Kalite 4x4 Bicubic Catmull-Rom Perspektif Düzeltme (2400px..3600px keskin harf kenarları):
       let warped = warpDynamic(
         srcRgba,
         width,
         height,
         cornersNormalized,
         Boolean(req.skipAutoDeskew),
-        !allowAxisDeskew,
-        req.maxOutputLongEdge || (req.fastLiveMode ? 2200 : 3600),
-        Boolean(req.fastLiveMode)
+        !allowAxisDeskew
       );
 
       // Gerçek Kağıt Yüzeyi (Albedo/Krominans) + Kadraj Kenarı Yarım Yığın Kontrolü:
-      // Boş siyah timsah derisi masa (new1080) ve çiçekli örtü (new4k) sahnelerini %100 reddeder!
+      // Boş siyah timsah derisi masa (new1080), beyaz çarşaf ve çiçekli örtü (new4k) sahnelerini %100 reddeder!
+      // Manuel deklanşörde dahi gerçek kağıt gövdesi (verifyWarpedPaperBody) zorunludur; yalnızca video geçiş
+      // koruyucuları (el/sliver/eğiklik) esnetilir ki kağıt asla ham 9:16 kareye düşmeden tam 4 köşesinden kesilsin!
       const fullBorderHandScan = hasOuterDarkOrVividScene(srcRgba, width, height);
-      if (
-        !req.overrideCornersNormalized &&
-        (!verifyWarpedPaperBody(warped.rgba, warped.width, warped.height) ||
-          hasSevereResidualSkew(warped.rgba, warped.width, warped.height) ||
-          isWarpedEdgeSliver(warped.rgba, warped.width, warped.height, cornersNormalized) ||
-          hasWarpedHandIntrusion(warped.rgba, warped.width, warped.height, fullBorderHandScan) ||
-          hasPerimeterHandBridge(srcRgba, width, height, cornersNormalized))
-      ) {
+      const failedPaperBody =
+        !verifyWarpedPaperBody(warped.rgba, warped.width, warped.height) ||
+        hasSevereResidualSkew(warped.rgba, warped.width, warped.height) ||
+        isWarpedEdgeSliver(warped.rgba, warped.width, warped.height, cornersNormalized);
+      const failedStrictGuards =
+        !req.manualAllowSoftGuards &&
+        (hasWarpedHandIntrusion(warped.rgba, warped.width, warped.height, fullBorderHandScan) ||
+          hasPerimeterHandBridge(srcRgba, width, height, cornersNormalized));
+      if (!req.overrideCornersNormalized && (failedPaperBody || failedStrictGuards)) {
         self.postMessage({
           type: "PROCESS_DONE",
           payload: {
@@ -4022,6 +4083,40 @@ async function handleWorkerMessage(msg) {
 
       // 3. Mürekkep yoğunluğu & 16x16 parmak izi analizi (kontrast eğrisinden önce ölçülür; soluk ızgarayı korur)
       const ink = analyzeInk(warped.rgba, warped.width, warped.height);
+
+      // Boş beyaz çarşaf / beyaz masa / duvar koruması:
+      // 3+ kamera kenarına sıfır yapışmış VE üzerinde hiç mürekkep/yazı bulunmayan kare gerçek sınav kağıdı değildir!
+      if (!req.overrideCornersNormalized && ink.isBlankPage) {
+        let flushCnt = 0;
+        if (Math.min(cornersNormalized[0].x, cornersNormalized[3].x) <= 0.025) flushCnt++;
+        if (Math.max(cornersNormalized[1].x, cornersNormalized[2].x) >= 0.975) flushCnt++;
+        if (Math.min(cornersNormalized[0].y, cornersNormalized[1].y) <= 0.025) flushCnt++;
+        if (Math.max(cornersNormalized[2].y, cornersNormalized[3].y) >= 0.975) flushCnt++;
+        if (flushCnt >= 3) {
+          self.postMessage({
+            type: "PROCESS_DONE",
+            payload: {
+              requestId: req.requestId,
+              hasDocument: false,
+              isBlankPage: true,
+              inkCoverageRatio: 0,
+              cornersNormalized: cornersNormalized,
+              cornerConfidence: 0,
+              detectorUsed: detectorUsed,
+              orientationAngle: 0,
+              orientationConfidence: 0,
+              warpedRgbaBuffer: null,
+              warpedWidth: 0,
+              warpedHeight: 0,
+              naturalWidthMm: 210,
+              naturalHeightMm: 297,
+              paperFormatLabel: "Yok",
+              strokeSignature: []
+            }
+          });
+          return;
+        }
+      }
 
       // 4. Kurşun Kalem Dostu Gölge Silme & Nötr Beyaz Dengeleme + Keskinleştirme
       let finalRgba = warped.rgba;
