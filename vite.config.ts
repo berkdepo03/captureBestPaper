@@ -70,7 +70,11 @@ function mobileHttpsBridgePlugin(): Plugin {
   };
 }
 
+const rawBasePath = (process.env.VITE_BASE_PATH || '/').trim().replace(/\/+$/, '');
+const viteBasePath = rawBasePath ? `${rawBasePath}/` : '/';
+
 export default defineConfig({
+  base: viteBasePath,
   plugins: [react(), tailwindcss(), mobileHttpsBridgePlugin()],
   optimizeDeps: {
     exclude: ['onnxruntime-web'],
