@@ -10,6 +10,7 @@ import {
   Film,
   HelpCircle,
   Layers,
+  Lock,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -87,6 +88,9 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
   const filePreviewVideoRef = useRef<HTMLVideoElement | null>(null);
   const gallerySectionRef = useRef<HTMLDivElement | null>(null);
 
+  // Öğretmen sınav kağıdının türünü (Yığından / Tek Yüz / Arkalı-Önlü) bilinçli olarak seçmeden
+  // Canlı AI Çekim veya Galeriden Video Seç alanları açılmaz.
+  const [hasSelectedScanMode, setHasSelectedScanMode] = useState(false);
   // Canlı Çekim varsayılan ve birincil (soldaki) sekmedir; Galeriden Video Seç sağdadır.
   const [sourceTab, setSourceTab] = useState<'camera' | 'video'>('camera');
   const [settings, setSettings] = useState<ScannerPipelineSettings>({
@@ -177,6 +181,14 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
       });
     },
     []
+  );
+
+  const handleSelectScanMode = useCallback(
+    (mode: ScanPageMode) => {
+      setHasSelectedScanMode(true);
+      handleUpdateSettings({ scanMode: mode });
+    },
+    [handleUpdateSettings]
   );
 
   const handleStartCamera = useCallback(async (): Promise<boolean> => {
@@ -481,8 +493,8 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
 
   return (
     <div className={`space-y-4 ${className}`}>
-      {/* EN ÜST: Açıklamalı Tarama Yöntemi Başlığı & Ana Sekmeler (Solda Canlı Çekim, Sağda Video) */}
-      <section className="bg-white border border-slate-300 rounded-xl p-3.5 sm:p-4 shadow-sm space-y-3">
+      {/* EN ÜST: Başlık */}
+      <section className="bg-white border border-slate-300 rounded-xl p-3.5 sm:p-4 shadow-sm">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
           <div>
             <div className="flex items-center gap-2 flex-wrap">
@@ -491,84 +503,17 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
                 %100 Cihaz İçi Yapay Zeka
               </span>
               <h1 className="text-base sm:text-lg font-extrabold text-slate-900">
-                Sınav Kağıdı Akıllı Tarama Yöntemi
+                Sınav Kağıdı Akıllı Tarama Modülü
               </h1>
             </div>
             <p className="text-xs sm:text-sm text-slate-700 mt-1 leading-relaxed">
-              Video kaydı bulanıklığı ve zaman kaybı yaşamadan{' '}
-              <strong className="text-slate-900">Canlı Çekim</strong> ile tek seferde en net
-              kareleri otomatik yakalayın veya hazırdaki bir videodan{' '}
-              <strong className="text-slate-900">Galeriden Video Seç</strong> ile sayfaları
-              ayıklayın. Her iki modda da kaldığınız yerden devam edebilirsiniz.
+              Önce <strong className="text-slate-900">1. Adım</strong>da sınav kağıtlarınızın
+              çekim akışı modunu belirleyin; ardından{' '}
+              <strong className="text-slate-900">Canlı Çekim</strong> veya{' '}
+              <strong className="text-slate-900">Galeriden Video Seç</strong> ile taramaya
+              başlayın.
             </p>
           </div>
-        </div>
-
-        <div className="grid grid-cols-2 gap-2.5" role="tablist" aria-label="Tarama kaynağı seçimi">
-          {/* SOLDA (Birincil, Varsayılan Aktif): Canlı Çekim */}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={sourceTab === 'camera'}
-            disabled={isProcessingVideo}
-            onClick={() => handleTabSwitch('camera')}
-            className={`flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 px-3.5 py-3 rounded-xl border-2 text-left transition-colors cursor-pointer disabled:cursor-not-allowed ${
-              sourceTab === 'camera'
-                ? 'bg-slate-900 border-slate-900 text-white shadow-sm'
-                : 'bg-slate-50 border-slate-300 text-slate-900 hover:bg-slate-100'
-            }`}
-          >
-            <div className="flex items-center gap-2.5">
-              <Camera className="w-5 h-5 shrink-0" />
-              <div>
-                <div className="text-sm font-extrabold">Canlı Çekim</div>
-                <div
-                  className={`text-xs ${
-                    sourceTab === 'camera' ? 'text-slate-200' : 'text-slate-700'
-                  }`}
-                >
-                  AI eşit kenar + anlık seri net kare
-                </div>
-              </div>
-            </div>
-            <span
-              className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold shrink-0 ${
-                sourceTab === 'camera'
-                  ? 'bg-emerald-600 text-white'
-                  : 'bg-emerald-100 text-emerald-900'
-              }`}
-            >
-              Önerilen
-            </span>
-          </button>
-
-          {/* SAĞDA (İkincil): Galeriden Video Seç */}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={sourceTab === 'video'}
-            disabled={isProcessingVideo}
-            onClick={() => handleTabSwitch('video')}
-            className={`flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 px-3.5 py-3 rounded-xl border-2 text-left transition-colors cursor-pointer disabled:cursor-not-allowed ${
-              sourceTab === 'video'
-                ? 'bg-slate-900 border-slate-900 text-white shadow-sm'
-                : 'bg-slate-50 border-slate-300 text-slate-900 hover:bg-slate-100'
-            }`}
-          >
-            <div className="flex items-center gap-2.5">
-              <Film className="w-5 h-5 shrink-0" />
-              <div>
-                <div className="text-sm font-extrabold">Galeriden Video Seç</div>
-                <div
-                  className={`text-xs ${
-                    sourceTab === 'video' ? 'text-slate-200' : 'text-slate-700'
-                  }`}
-                >
-                  Kayıtlı MP4 / MOV dosyası ayıkla
-                </div>
-              </div>
-            </div>
-          </button>
         </div>
       </section>
 
@@ -607,18 +552,42 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
         </div>
       )}
 
-      {/* KAĞIT ÇEKİM AKIŞI MODU (Canlı AI Çekim üstünde konumlandırıldı + GIF Rehberi) */}
+      {/* 1. ADIM (ZORUNLU): KAĞIT ÇEKİM AKIŞI MODU */}
       <section
         data-testid="scan-mode-selector-top"
-        className="bg-white border border-slate-300 rounded-xl p-3.5 sm:p-4 shadow-sm space-y-3"
+        className={`rounded-xl p-3.5 sm:p-4 shadow-sm space-y-3 transition-colors ${
+          hasSelectedScanMode
+            ? 'bg-white border border-slate-300'
+            : 'bg-amber-50 border-2 border-amber-500'
+        }`}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-xs sm:text-sm font-extrabold uppercase tracking-wide text-slate-900">
-              Kağıt Çekim Akışı Modu (Çekim Yönteminize Göre Seçin)
-            </h2>
-            <p className="text-xs text-slate-700 mt-0.5">
-              Canlı çekimde sayfa etiketleme ve kamera açılışındaki GIF yönlendirmesi seçtiğiniz moda göre çalışır.
+            <div className="flex items-center gap-2 flex-wrap">
+              <span
+                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold uppercase tracking-wide ${
+                  hasSelectedScanMode
+                    ? 'bg-emerald-700 text-white'
+                    : 'bg-amber-600 text-white'
+                }`}
+              >
+                {hasSelectedScanMode ? (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    1. Adım Tamamlandı
+                  </>
+                ) : (
+                  '1. Adım • Zorunlu Seçim'
+                )}
+              </span>
+              <h2 className="text-xs sm:text-sm font-extrabold uppercase tracking-wide text-slate-900">
+                Kağıt Çekim Akışı Modunu Seçin
+              </h2>
+            </div>
+            <p className="text-xs text-slate-700 mt-1">
+              {hasSelectedScanMode
+                ? 'Canlı çekim, sayfa etiketleme, kamera GIF rehberi ve video tarama seçtiğiniz moda göre çalışır.'
+                : 'Canlı AI çekim veya galeriden video yükleme alanını açmak için önce sınav kağıtlarınızın nasıl olduğunu aşağıdan belirleyin.'}
             </p>
           </div>
           <button
@@ -636,7 +605,7 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           {(
             [
               { value: 'auto', icon: <Layers className="w-4 h-4 shrink-0" /> },
@@ -645,30 +614,46 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
             ] as Array<{ value: ScanPageMode; icon: React.ReactNode }>
           ).map((item) => {
             const detail = MODE_GUIDE_DETAILS[item.value];
-            const active = settings.scanMode === item.value;
+            const active = hasSelectedScanMode && settings.scanMode === item.value;
             return (
               <button
                 key={item.value}
                 type="button"
                 disabled={isProcessingVideo}
-                onClick={() => handleUpdateSettings({ scanMode: item.value })}
-                className={`flex flex-col items-start p-2.5 rounded-lg border-2 text-left transition-colors cursor-pointer disabled:cursor-not-allowed ${
+                onClick={() => handleSelectScanMode(item.value)}
+                className={`flex flex-col items-start justify-between p-3 rounded-lg border-2 text-left transition-colors cursor-pointer disabled:cursor-not-allowed ${
                   active
                     ? 'bg-slate-900 border-slate-900 text-white shadow-sm'
-                    : 'bg-slate-50 border-slate-300 text-slate-900 hover:bg-slate-100'
+                    : hasSelectedScanMode
+                      ? 'bg-slate-50 border-slate-300 text-slate-900 hover:bg-slate-100'
+                      : 'bg-white border-amber-400 text-slate-900 hover:bg-amber-100 hover:border-amber-600 shadow-sm'
                 }`}
               >
-                <span className="inline-flex items-center gap-1.5 text-xs font-extrabold">
-                  {item.icon}
-                  {detail.shortTitle}
-                </span>
-                <span
-                  className={`text-xs mt-0.5 ${
-                    active ? 'text-slate-200' : 'text-slate-700'
-                  }`}
-                >
-                  {detail.shortHint}
-                </span>
+                <div className="w-full space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-extrabold">
+                      {item.icon}
+                      {detail.shortTitle}
+                    </span>
+                    {active && (
+                      <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-bold shrink-0">
+                        Seçili
+                      </span>
+                    )}
+                  </div>
+                  <span
+                    className={`block text-xs ${
+                      active ? 'text-slate-200' : 'text-slate-700'
+                    }`}
+                  >
+                    {detail.shortHint}
+                  </span>
+                </div>
+                {!hasSelectedScanMode && (
+                  <span className="mt-2 inline-flex items-center px-2 py-0.5 rounded bg-amber-100 text-amber-950 text-[11px] font-bold">
+                    Seçmek için dokunun →
+                  </span>
+                )}
               </button>
             );
           })}
@@ -678,43 +663,151 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
           <ScanModeGuidePanel
             activeMode={settings.scanMode}
             disabled={isProcessingVideo}
-            onSelectMode={(mode) => handleUpdateSettings({ scanMode: mode })}
+            onSelectMode={handleSelectScanMode}
           />
         )}
       </section>
 
-      {/* CANLI VİZÖR VEYA VİDEO SEÇİM ALANI */}
-      <LiveCaptureStage
-        sourceTab={sourceTab}
-        scanMode={settings.scanMode}
-        isLiveCameraActive={isLiveCameraActive}
-        isLiveCameraPaused={isLiveCameraPaused}
-        showLiveGuideModal={showLiveGuideModal}
-        hideLiveGuideForever={hideLiveGuideForever}
-        pageCount={pages.length}
-        pendingReviewPage={pendingReviewPage}
-        loadArchivalUrl={loadArchivalUrl}
-        isProcessingVideo={isProcessingVideo}
-        videoProgress={videoProgress}
-        telemetry={telemetry}
-        cameraVideoRef={cameraVideoRef}
-        filePreviewVideoRef={filePreviewVideoRef}
-        onStartCamera={handleStartCamera}
-        onStopCamera={handleStopCamera}
-        onPauseCamera={handlePauseCamera}
-        onResumeCamera={handleResumeCamera}
-        onDismissLiveGuide={handleDismissLiveGuide}
-        onOpenLiveGuide={handleOpenLiveGuide}
-        onToggleTorch={handleToggleTorch}
-        onToggleAutoCapture={handleToggleAutoCapture}
-        onManualCapture={handleManualCapture}
-        onConfirmPendingCapture={handleConfirmPendingCapture}
-        onRejectPendingCapture={handleRejectPendingCapture}
-        onRotatePendingCapture={handleRotatePendingCapture}
-        onSelectVideoFile={handleSelectVideoFile}
-        onAbortVideoScan={handleAbortVideoScan}
-        onRunSyntheticDemo={handleRunSyntheticDemo}
-      />
+      {/* 2. ADIM: MOD SEÇİLENE KADAR CANLI ÇEKİM VE GALERİDEN VİDEO ALANLARI KİLİTLİDİR */}
+      {!hasSelectedScanMode ? (
+        <section
+          data-testid="scan-mode-required-gate"
+          className="bg-slate-100 border-2 border-dashed border-slate-400 rounded-xl p-6 sm:p-8 text-center space-y-3"
+        >
+          <div className="w-12 h-12 rounded-2xl bg-slate-900 text-amber-400 flex items-center justify-center mx-auto shadow">
+            <Lock className="w-6 h-6" />
+          </div>
+          <div className="space-y-1 max-w-lg mx-auto">
+            <h3 className="text-sm sm:text-base font-extrabold text-slate-900">
+              2. Adım: Canlı AI Çekim ve Galeriden Video Yükleme Alanı
+            </h3>
+            <p className="text-xs sm:text-sm text-slate-700 leading-relaxed">
+              Lütfen önce yukarıdaki <strong className="text-slate-900">1. Adım</strong>dan sınav
+              kağıtlarınızın nasıl olduğunu seçin (
+              <strong className="text-slate-900">Yığından Çekme</strong>,{' '}
+              <strong className="text-slate-900">Sadece Ön Yüz</strong> veya{' '}
+              <strong className="text-slate-900">Arkalı-Önlü</strong>). Seçim yaptığınızda hem{' '}
+              <strong className="text-slate-900">Tam Ekran Canlı AI Çekim</strong> hem de{' '}
+              <strong className="text-slate-900">Galeriden Video Seç</strong> alanları otomatik
+              olarak açılacaktır.
+            </p>
+          </div>
+        </section>
+      ) : (
+        <>
+          {/* 2. ADIM SEKMELERİ: Canlı Çekim (Solda) & Galeriden Video Seç (Sağda) */}
+          <section className="bg-white border border-slate-300 rounded-xl p-3.5 sm:p-4 shadow-sm space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h2 className="text-xs sm:text-sm font-extrabold uppercase tracking-wide text-slate-900">
+                2. Adım: Tarama Yöntemini Seçin
+              </h2>
+              <span className="text-xs font-semibold text-emerald-800">
+                Aktif Akış: <strong>{MODE_GUIDE_DETAILS[settings.scanMode].shortTitle}</strong>
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5" role="tablist" aria-label="Tarama kaynağı seçimi">
+              {/* SOLDA (Birincil, Varsayılan Aktif): Canlı Çekim */}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sourceTab === 'camera'}
+                disabled={isProcessingVideo}
+                onClick={() => handleTabSwitch('camera')}
+                className={`flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 px-3.5 py-3 rounded-xl border-2 text-left transition-colors cursor-pointer disabled:cursor-not-allowed ${
+                  sourceTab === 'camera'
+                    ? 'bg-slate-900 border-slate-900 text-white shadow-sm'
+                    : 'bg-slate-50 border-slate-300 text-slate-900 hover:bg-slate-100'
+                }`}
+              >
+                <div className="flex items-center gap-2.5">
+                  <Camera className="w-5 h-5 shrink-0" />
+                  <div>
+                    <div className="text-sm font-extrabold">Canlı Çekim</div>
+                    <div
+                      className={`text-xs ${
+                        sourceTab === 'camera' ? 'text-slate-200' : 'text-slate-700'
+                      }`}
+                    >
+                      AI eşit kenar + anlık seri net kare
+                    </div>
+                  </div>
+                </div>
+                <span
+                  className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold shrink-0 ${
+                    sourceTab === 'camera'
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-emerald-100 text-emerald-900'
+                  }`}
+                >
+                  Önerilen
+                </span>
+              </button>
+
+              {/* SAĞDA (İkincil): Galeriden Video Seç */}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sourceTab === 'video'}
+                disabled={isProcessingVideo}
+                onClick={() => handleTabSwitch('video')}
+                className={`flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 px-3.5 py-3 rounded-xl border-2 text-left transition-colors cursor-pointer disabled:cursor-not-allowed ${
+                  sourceTab === 'video'
+                    ? 'bg-slate-900 border-slate-900 text-white shadow-sm'
+                    : 'bg-slate-50 border-slate-300 text-slate-900 hover:bg-slate-100'
+                }`}
+              >
+                <div className="flex items-center gap-2.5">
+                  <Film className="w-5 h-5 shrink-0" />
+                  <div>
+                    <div className="text-sm font-extrabold">Galeriden Video Seç</div>
+                    <div
+                      className={`text-xs ${
+                        sourceTab === 'video' ? 'text-slate-200' : 'text-slate-700'
+                      }`}
+                    >
+                      Kayıtlı MP4 / MOV dosyası ayıkla
+                    </div>
+                  </div>
+                </div>
+              </button>
+            </div>
+          </section>
+
+          {/* CANLI VİZÖR VEYA VİDEO SEÇİM ALANI */}
+          <LiveCaptureStage
+            sourceTab={sourceTab}
+            scanMode={settings.scanMode}
+            isLiveCameraActive={isLiveCameraActive}
+            isLiveCameraPaused={isLiveCameraPaused}
+            showLiveGuideModal={showLiveGuideModal}
+            hideLiveGuideForever={hideLiveGuideForever}
+            pageCount={pages.length}
+            pendingReviewPage={pendingReviewPage}
+            loadArchivalUrl={loadArchivalUrl}
+            isProcessingVideo={isProcessingVideo}
+            videoProgress={videoProgress}
+            telemetry={telemetry}
+            cameraVideoRef={cameraVideoRef}
+            filePreviewVideoRef={filePreviewVideoRef}
+            onStartCamera={handleStartCamera}
+            onStopCamera={handleStopCamera}
+            onPauseCamera={handlePauseCamera}
+            onResumeCamera={handleResumeCamera}
+            onDismissLiveGuide={handleDismissLiveGuide}
+            onOpenLiveGuide={handleOpenLiveGuide}
+            onToggleTorch={handleToggleTorch}
+            onToggleAutoCapture={handleToggleAutoCapture}
+            onManualCapture={handleManualCapture}
+            onConfirmPendingCapture={handleConfirmPendingCapture}
+            onRejectPendingCapture={handleRejectPendingCapture}
+            onRotatePendingCapture={handleRotatePendingCapture}
+            onSelectVideoFile={handleSelectVideoFile}
+            onAbortVideoScan={handleAbortVideoScan}
+            onRunSyntheticDemo={handleRunSyntheticDemo}
+          />
+        </>
+      )}
 
       {/* TARAMA AYARLARI VE YAPAY ZEKA DURUMU */}
       <ScannerHeaderBar

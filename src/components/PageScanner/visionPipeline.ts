@@ -2450,6 +2450,220 @@ export function detectCornersGeometricFallback(
   };
 }
 
+/**
+ * Yalnızca "Galeriden Video Seç" boru hattı için parlak/koyu ahşap masa yansımasına (glare)
+ * dayanıklı geometrik ön-izleme köşe bulucu.
+ * - Canlı kamera yoluna (`detectCornersGeometricFallback`) DOKUNMAZ.
+ * - Yalnızca kadraj kenarına (<= %3) yaslanıp parlak ceviz/koyu masadaki tavan ışığı yansımasını
+ *   (koyu masadan belirgin parlak ama beyaz kağıttan koyu şerit) içine alan dörtgenleri içeri
+ *   kırparak `handPenalty=0.006` yanlış alarmını önler; mat koyu masalara (v14/vid24) dokunmaz.
+ */
+export function detectGalleryPreviewCorners(
+  rgba: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number
+): GeometricCornerDetection {
+  const base = detectCornersGeometricFallback(rgba, width, height);
+  const contrastDelta = base.contrastDelta ?? 0;
+
+  if (base.hasDocument && contrastDelta >= 16) {
+    const trimmed = trimGlossyDeskGlareFromQuad(
+      rgba,
+      width,
+      height,
+      base.cornersNormalized,
+      contrastDelta
+    );
+    if (trimmed) {
+      return {
+        ...base,
+        cornersNormalized: trimmed,
+      };
+    }
+  }
+
+  return base;
+}
+
+function trimGlossyDeskGlareFromQuad(
+  rgba: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number,
+  quad: PageQuad,
+  contrastDelta: number
+): PageQuad | null {
+  if (width < 48 || height < 48) return null;
+  const ordered = orderQuadClockwise(quad);
+  const [tl, tr, br, bl] = ordered;
+
+  // Yalnızca kadraj sınırına taşmış kenarlarda (parlak masa yansımasının Otsu eşiğini kenara
+  // kadar çektiği durumlarda) kontrol yap — mat masada temiz duran dörtgenlere dokunma!
+  const nearTop = Math.min(tl.y, tr.y) <= 0.032;
+  const nearBot = Math.max(bl.y, br.y) >= 0.968;
+  const nearLeft = Math.min(tl.x, bl.x) <= 0.032;
+  const nearRight = Math.max(tr.x, br.x) >= 0.968;
+  if (!nearTop && !nearBot && !nearLeft && !nearRight) return null;
+
+  const sampleUV = (u: number, v: number) => {
+    const nx =
+      (1 - u) * (1 - v) * tl.x +
+      u * (1 - v) * tr.x +
+      u * v * br.x +
+      (1 - u) * v * bl.x;
+    const ny =
+      (1 - u) * (1 - v) * tl.y +
+      u * (1 - v) * tr.y +
+      u * v * br.y +
+      (1 - u) * v * bl.y;
+    const px = Math.max(0, Math.min(width - 1, Math.round(nx * (width - 1))));
+    const py = Math.max(0, Math.min(height - 1, Math.round(ny * (height - 1))));
+    const si = (py * width + px) * 4;
+    const r = rgba[si]!;
+    const g = rgba[si + 1]!;
+    const b = rgba[si + 2]!;
+    const lum = (77 * r + 150 * g + 29 * b) >> 8;
+    const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+    return { r, g, b, lum, chroma };
+  };
+
+  // 1) İç kağıt çekirdeğinden aydınlatma-bağımsız beyaz kağıt parlaklığını ve renk dengesini ölç
+  const coreLums: number[] = [];
+  const coreRBs: number[] = [];
+  for (let iv = 6; iv <= 18; iv++) {
+    const v = iv / 24;
+    for (let iu = 6; iu <= 18; iu++) {
+      const u = iu / 24;
+      const pt = sampleUV(u, v);
+      if (pt.lum >= 105 && pt.chroma <= 64) {
+        coreLums.push(pt.lum);
+        coreRBs.push(pt.r - pt.b);
+      }
+    }
+  }
+  if (coreLums.length < 24) return null;
+  coreLums.sort((a, b) => a - b);
+  coreRBs.sort((a, b) => a - b);
+  const paperP60 = coreLums[Math.floor(coreLums.length * 0.6)]!;
+  const paperMedRB = coreRBs[Math.floor(coreRBs.length * 0.5)]!;
+  if (paperP60 < 128) return null;
+
+  // En koyu dış çerçeve köşe parlaklığı (yalnızca koyu/ahşap masada devreye gir)
+  let darkBg = 255;
+  const cornerChecks: ReadonlyArray<[number, number]> = [
+    [0.01, 0.01],
+    [0.93, 0.01],
+    [0.93, 0.93],
+    [0.01, 0.93],
+  ];
+  for (const [fx, fy] of cornerChecks) {
+    let s = 0;
+    let c = 0;
+    const x0 = Math.floor(width * fx);
+    const x1 = Math.max(x0 + 2, Math.floor(width * (fx + 0.05)));
+    const y0 = Math.floor(height * fy);
+    const y1 = Math.max(y0 + 2, Math.floor(height * (fy + 0.05)));
+    for (let y = y0; y < y1; y += 2) {
+      for (let x = x0; x < x1; x += 2) {
+        const si = (y * width + x) * 4;
+        s += (77 * rgba[si]! + 150 * rgba[si + 1]! + 29 * rgba[si + 2]!) >> 8;
+        c++;
+      }
+    }
+    if (c > 0) {
+      const m = s / c;
+      if (m < darkBg) darkBg = m;
+    }
+  }
+  if (darkBg > 105 || paperP60 - darkBg < 48) return null;
+
+  const paperMinLum = Math.max(darkBg + 36, paperP60 * 0.72);
+
+  const measureStrip = (edge: 'top' | 'bottom' | 'left' | 'right', d: number) => {
+    const lums: number[] = [];
+    let cleanPaperHits = 0;
+    let warmGlareHits = 0;
+    const samples = 20;
+    for (let i = 0; i < samples; i++) {
+      const s = 0.16 + (i / (samples - 1)) * 0.68;
+      const u = edge === 'left' ? d : edge === 'right' ? 1 - d : s;
+      const v = edge === 'top' ? d : edge === 'bottom' ? 1 - d : s;
+      const pt = sampleUV(u, v);
+      lums.push(pt.lum);
+      const excessWarmRB = pt.r - pt.b - paperMedRB;
+      if (pt.lum >= paperMinLum * 0.94 && excessWarmRB <= 22 && pt.chroma <= 64) {
+        cleanPaperHits++;
+      } else if (pt.lum >= darkBg + 20 && pt.lum < paperMinLum && excessWarmRB >= 10) {
+        warmGlareHits++;
+      }
+    }
+    lums.sort((a, b) => a - b);
+    const p50 = lums[Math.floor(lums.length * 0.5)]!;
+    const p65 = lums[Math.floor(lums.length * 0.65)]!;
+    return {
+      isCleanPaper: p65 >= paperMinLum && cleanPaperHits / samples >= 0.55,
+      isGlossyGlare:
+        (p50 >= darkBg + 18 && p65 < paperMinLum) || warmGlareHits / samples >= 0.35,
+    };
+  };
+
+  const findEdgeTrim = (
+    edge: 'top' | 'bottom' | 'left' | 'right',
+    isNearBorder: boolean
+  ): number => {
+    if (!isNearBorder) return 0;
+    const s0 = measureStrip(edge, 0.008);
+    const s1 = measureStrip(edge, 0.016);
+    if (s0.isCleanPaper || s1.isCleanPaper) return 0;
+    // Yalnızca gerçekten parlak masa yansıması (koyu masadan parlak ama kağıttan koyu/sıcak şerit) varsa kırp!
+    if (!s0.isGlossyGlare && !s1.isGlossyGlare) return 0;
+    for (let step = 2; step <= 32; step++) {
+      const d = step * 0.01;
+      if (measureStrip(edge, d).isCleanPaper && measureStrip(edge, d + 0.01).isCleanPaper) {
+        return Math.max(0, d - 0.005);
+      }
+    }
+    return 0;
+  };
+
+  const trimT = findEdgeTrim('top', nearTop);
+  const trimB = findEdgeTrim('bottom', nearBot);
+  const trimL = findEdgeTrim('left', nearLeft);
+  const trimR = findEdgeTrim('right', nearRight);
+
+  if (trimT < 0.015 && trimB < 0.015 && trimL < 0.015 && trimR < 0.015) {
+    return null;
+  }
+  if (trimT + trimB > 0.38 || trimL + trimR > 0.38) {
+    return null;
+  }
+
+  const mapUV = (u: number, v: number): Point2D => ({
+    x:
+      (1 - u) * (1 - v) * tl.x +
+      u * (1 - v) * tr.x +
+      u * v * br.x +
+      (1 - u) * v * bl.x,
+    y:
+      (1 - u) * (1 - v) * tl.y +
+      u * (1 - v) * tr.y +
+      u * v * br.y +
+      (1 - u) * v * bl.y,
+  });
+
+  const candidateQuad: PageQuad = [
+    mapUV(trimL, trimT),
+    mapUV(1 - trimR, trimT),
+    mapUV(1 - trimR, 1 - trimB),
+    mapUV(trimL, 1 - trimB),
+  ];
+
+  const validated = validateAndRepairDocumentQuad(candidateQuad, width, height);
+  if (!validated) return null;
+  const suit = evaluateFrameSuitability(rgba, width, height, validated, contrastDelta);
+  if (!suit.hasPaperBody || suit.isSeverelyClipped) return null;
+  return validated;
+}
+
 function isEdgeClippedHalfSheet(
   lumArr: Uint8Array,
   w: number,

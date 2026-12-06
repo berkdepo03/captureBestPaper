@@ -370,16 +370,34 @@ export function drawRotatedVideoFrame(
   dstW: number,
   dstH: number
 ): void {
-  if (rotationDeg === 0) {
+  // Bazı mobil WebCodecs çözücüleri VideoFrame çıktısını zaten tkhd açısıyla döndürülmüş verir;
+  // en-boy oranı hedef tuvalle zaten uyuşuyorsa çift 90° döndürmeyi önle!
+  let effectiveRot: 0 | 90 | 180 | 270 = rotationDeg;
+  if (
+    typeof VideoFrame !== 'undefined' &&
+    frame instanceof VideoFrame &&
+    (rotationDeg === 90 || rotationDeg === 270)
+  ) {
+    const fw = frame.displayWidth || frame.codedWidth || 0;
+    const fh = frame.displayHeight || frame.codedHeight || 0;
+    if (fw > 0 && fh > 0 && dstW > 0 && dstH > 0) {
+      const sameOrientation = (fw >= fh) === (dstW >= dstH);
+      if (sameOrientation) {
+        effectiveRot = 0;
+      }
+    }
+  }
+
+  if (effectiveRot === 0) {
     ctx.drawImage(frame, 0, 0, dstW, dstH);
     return;
   }
   ctx.save();
-  if (rotationDeg === 90) {
+  if (effectiveRot === 90) {
     ctx.translate(dstW, 0);
     ctx.rotate(Math.PI * 0.5);
     ctx.drawImage(frame, 0, 0, dstH, dstW);
-  } else if (rotationDeg === 180) {
+  } else if (effectiveRot === 180) {
     ctx.translate(dstW, dstH);
     ctx.rotate(Math.PI);
     ctx.drawImage(frame, 0, 0, dstW, dstH);
@@ -529,8 +547,10 @@ export async function decodeMp4Deterministically(
       const chunkBuf = await readFileRange(file, startOff, endOff - startOff);
 
       for (let k = i; k <= batchEnd && !shouldAbort() && !decodeError; k++) {
+        // Mobil Android MediaCodec donanım çözücülerinin kısıtlı 4K yüzey havuzunu (4-8 tampon)
+        // taşırmadan masaüstünde tam hızı korumak için sıkı geri-basınç uygula
         while (
-          (decoder.decodeQueueSize >= 12 || decodedQueue.length >= 6) &&
+          (decoder.decodeQueueSize >= 6 || decodedQueue.length >= 3) &&
           !shouldAbort() &&
           !decodeError
         ) {
@@ -557,7 +577,7 @@ export async function decodeMp4Deterministically(
           })
         );
 
-        if (decodedQueue.length >= 3) {
+        if (decodedQueue.length >= 2) {
           await drainDecodedQueue();
         }
       }
