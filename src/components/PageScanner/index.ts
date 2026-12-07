@@ -4,7 +4,11 @@ export {
   default,
 } from './VideoPageScannerModule';
 
-export { PAGE_SCANNER_CONFIG } from './config';
+export {
+  PAGE_SCANNER_CONFIG,
+  PAGE_SCANNER_CHANGELOG,
+  type ScannerReleaseNote,
+} from './config';
 export { StorageAdapter } from './storageAdapter';
 export { VideoPageExtractorEngine } from './videoPageExtractor';
 export { evaluateLiveFramingGuidance } from './visionPipeline';

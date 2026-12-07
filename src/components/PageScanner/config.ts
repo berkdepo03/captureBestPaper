@@ -1,12 +1,68 @@
 import type { ScannerPipelineSettings } from './types';
 
+export interface ScannerReleaseNote {
+  version: string;
+  date: string;
+  summary: string;
+  changes: string[];
+}
+
+/**
+ * Her güncellemede yeni sürüm numarası ve değişiklik açıklaması en üste eklenir.
+ * Tek klasör taşınabilirliği için sürüm geçmişi doğrudan modül içinde tutulur.
+ */
+export const PAGE_SCANNER_CHANGELOG: readonly ScannerReleaseNote[] = [
+  {
+    version: '2.4.0',
+    date: '2026-12-07',
+    summary:
+      'Canlı çekimde sayfa kaybı/üzerine yazma ve başa dönme döngüsü giderildi; sürüm notları eklendi.',
+    changes: [
+      'Canlı kamerada onaylı sayfaların üzerine yazma kapatıldı; her onaylanan çekim yeni sayfa olarak kaydedilir ve toplam sayı fiziksel kağıt sayısıyla birebir örtüşür.',
+      'Aynı şablonlu farklı öğrenci kağıtlarında sahte mükerrer tespiti tüm-20-yama 160×224 sıkı el yazısı eşleşmesiyle giderildi.',
+      'Mükerrer uyarısı sonrası sonsuz yeniden çekim döngüsü sabit dörtgen ve hareket/soğuma sıfırlamasıyla çözüldü; OPFS/IndexedDB oturum kayıtları sıraya alındı.',
+      'Üst başlığa görünür sürüm numarası (v2.4.0) ve açılır güncelleme notları paneli eklendi.',
+    ],
+  },
+  {
+    version: '2.3.0',
+    date: '2026-12-06',
+    summary:
+      'Galeriden video ayıklamada netlik, el reddi, sıfır kaymalı mobil kare okuma ve parlak masa korumaları.',
+    changes: [
+      'Mobil rVFC kare okuma sıfır kaymayla dondurulmuş sahne tuvalinden alınacak şekilde yenilendi; el ve parmak içeren kareler kesin olarak eleniyor.',
+      'Parlak koyu masa yansımalarında kağıt dışı yüzey ve kesik kenar mükerrer korumaları ile 24 sayfalık geriye dönük mükerrer kontrolü eklendi.',
+    ],
+  },
+  {
+    version: '2.2.0',
+    date: '2026-12-06',
+    summary:
+      'Zorunlu 1. Adım çekim akışı seçimi ve parlak zemin üst kenar tespiti düzeltmesi.',
+    changes: [
+      'Kağıt çekim akışı modu seçilmeden Canlı Çekim ve Galeriden Video alanları kilitli tutulur.',
+      'Parlak zemin ışık yansımasının üst kenar tespitini bozması giderildi ve odak oturma kararlılığı iyileştirildi.',
+    ],
+  },
+  {
+    version: '2.1.0',
+    date: '2026-12-06',
+    summary:
+      'Tam ekran canlı AI 3 kare hızlı seri çekim, anlık dondurma ve mod bazlı GIF rehberi.',
+    changes: [
+      '3. kare alındığı anda vizör dondurularak "Çekim Alındı! Telefonu hareket ettirebilirsiniz" bildirimi eklendi.',
+      'Tam ekran canlı kamera başlangıcında seçili moda özel GIF rehberi ve "Bir daha gösterme" tercihi eklendi.',
+    ],
+  },
+] as const;
+
 /**
  * Merkezi yapılandırma dosyası (Sıfır Binary Dosya Mimarisi).
  * Tüm WASM çalışma zamanı dosyaları ve .onnx ağırlıkları CORS uyumlu resmi CDN / Hugging Face
  * adreslerinden çekilir ve tarayıcının Cache API / IndexedDB deposunda önbelleklenir.
  */
 export const PAGE_SCANNER_CONFIG = {
-  version: '1.1.0',
+  version: '2.4.0',
   cacheNamespace: 'sinavmatik-page-scanner-models-v1',
   storageNamespace: 'sinavmatik-page-scanner-pages-v1',
 

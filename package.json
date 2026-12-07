@@ -1,7 +1,7 @@
 {
   "name": "sinavmatik-video-page-scanner",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.4.0",
   "type": "module",
   "scripts": {
     "dev": "concurrently -k \"vite --host\" \"tsx watch server.ts\" \"node scripts/dev-https-proxy.mjs\"",

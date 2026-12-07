@@ -9,12 +9,13 @@ import {
   FileText,
   Film,
   HelpCircle,
+  History,
   Layers,
   Lock,
   Sparkles,
   X,
 } from 'lucide-react';
-import { PAGE_SCANNER_CONFIG } from './config';
+import { PAGE_SCANNER_CHANGELOG, PAGE_SCANNER_CONFIG } from './config';
 import {
   buildNaturalAspectPdf,
   buildPagesZipBlob,
@@ -110,6 +111,7 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
   const [isLiveCameraActive, setIsLiveCameraActive] = useState(false);
   const [isLiveCameraPaused, setIsLiveCameraPaused] = useState(false);
   const [showModeGuideOnPage, setShowModeGuideOnPage] = useState(false);
+  const [showChangelogPanel, setShowChangelogPanel] = useState(false);
   const [showLiveGuideModal, setShowLiveGuideModal] = useState(false);
   const [hideLiveGuideForever, setHideLiveGuideForever] = useState(false);
   const hideLiveGuideRef = useRef(false);
@@ -493,14 +495,20 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
 
   return (
     <div className={`space-y-4 ${className}`}>
-      {/* EN ÜST: Başlık */}
-      <section className="bg-white border border-slate-300 rounded-xl p-3.5 sm:p-4 shadow-sm">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+      {/* EN ÜST: Başlık ve Sürüm Bilgisi */}
+      <section className="bg-white border border-slate-300 rounded-xl p-3.5 sm:p-4 shadow-sm space-y-2.5">
+        <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2.5">
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-700 text-white">
                 <Sparkles className="w-3.5 h-3.5" />
                 %100 Cihaz İçi Yapay Zeka
+              </span>
+              <span
+                data-testid="scanner-version-badge"
+                className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-slate-900 text-emerald-300 border border-slate-700"
+              >
+                v{PAGE_SCANNER_CONFIG.version}
               </span>
               <h1 className="text-base sm:text-lg font-extrabold text-slate-900">
                 Sınav Kağıdı Akıllı Tarama Modülü
@@ -514,7 +522,94 @@ export const VideoPageScannerModule: React.FC<VideoPageScannerProps> = ({
               başlayın.
             </p>
           </div>
+
+          <button
+            type="button"
+            data-testid="toggle-changelog-btn"
+            onClick={() => setShowChangelogPanel((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-800 cursor-pointer shrink-0 self-start"
+          >
+            <History className="w-3.5 h-3.5 text-emerald-700" />
+            <span>Sürüm Notları (v{PAGE_SCANNER_CONFIG.version})</span>
+            {showChangelogPanel ? (
+              <ChevronUp className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5" />
+            )}
+          </button>
         </div>
+
+        {/* En Son Sürüm Kısa Özeti */}
+        {PAGE_SCANNER_CHANGELOG[0] && (
+          <div className="text-[11px] sm:text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span className="font-extrabold text-emerald-800">
+              Son Güncelleme v{PAGE_SCANNER_CHANGELOG[0].version} ({PAGE_SCANNER_CHANGELOG[0].date}):
+            </span>
+            <span>{PAGE_SCANNER_CHANGELOG[0].summary}</span>
+          </div>
+        )}
+
+        {/* Açılır Sürüm Geçmişi Paneli */}
+        {showChangelogPanel && (
+          <div
+            data-testid="scanner-changelog-panel"
+            className="bg-slate-50 border border-slate-300 rounded-xl p-3 space-y-2.5"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2">
+              <h2 className="text-xs font-extrabold uppercase tracking-wide text-slate-900">
+                Güncelleme Geçmişi &amp; Sürüm Notları
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowChangelogPanel(false)}
+                className="p-1 rounded bg-slate-200 hover:bg-slate-300 text-slate-800 cursor-pointer"
+                aria-label="Sürüm notlarını kapat"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
+              {PAGE_SCANNER_CHANGELOG.map((rel, idx) => (
+                <div
+                  key={rel.version}
+                  className={`rounded-lg border p-2.5 space-y-1.5 ${
+                    idx === 0
+                      ? 'bg-white border-emerald-400'
+                      : 'bg-white border-slate-200'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-extrabold ${
+                          idx === 0
+                            ? 'bg-emerald-700 text-white'
+                            : 'bg-slate-800 text-white'
+                        }`}
+                      >
+                        v{rel.version}
+                      </span>
+                      {idx === 0 && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 text-[10px] font-bold">
+                          Güncel
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[11px] font-semibold text-slate-600">
+                      {rel.date}
+                    </span>
+                  </div>
+                  <p className="text-xs font-bold text-slate-900">{rel.summary}</p>
+                  <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-slate-700 leading-relaxed">
+                    {rel.changes.map((line, ci) => (
+                      <li key={ci}>{line}</li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </section>
 
       {restoredCountNotice > 0 && (
