@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -257,6 +258,7 @@ export const LiveCaptureStage: React.FC<LiveCaptureStageProps> = ({
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [reviewHighResUrl, setReviewHighResUrl] = useState<string | null>(null);
   const [reviewInspected, setReviewInspected] = useState(false);
+  const [confirmRetakeOpen, setConfirmRetakeOpen] = useState(false);
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
   const [viewportHeightPx, setViewportHeightPx] = useState<number | null>(null);
   const [dontShowGuideChecked, setDontShowGuideChecked] = useState<boolean>(hideLiveGuideForever);
@@ -336,6 +338,7 @@ export const LiveCaptureStage: React.FC<LiveCaptureStageProps> = ({
   // Çekim onay ekranı açıldığında yüksek çözünürlüklü arşiv görselini yükle
   useEffect(() => {
     setReviewInspected(false);
+    setConfirmRetakeOpen(false);
     if (!pendingReviewPage) {
       setReviewHighResUrl(null);
       return undefined;
@@ -415,6 +418,11 @@ export const LiveCaptureStage: React.FC<LiveCaptureStageProps> = ({
     isLiveCameraActive &&
     !isNativeFullscreen &&
     canRequestNativeFullscreen(fullscreenShellRef.current ?? (typeof document !== 'undefined' ? document.documentElement : null));
+
+  const currentReviewCount = pendingReviewPage
+    ? Math.max(pageCount, pendingReviewPage.pageNumber)
+    : pageCount;
+  const nextCaptureNumber = currentReviewCount + 1;
 
   return (
     <div
@@ -864,19 +872,19 @@ export const LiveCaptureStage: React.FC<LiveCaptureStageProps> = ({
                         `}</style>
                         <div
                           data-testid="blur-check-center-overlay"
-                          className="absolute inset-0 z-20 flex items-center justify-center p-5 pointer-events-none"
+                          className="absolute inset-0 z-20 flex items-center justify-center p-4 pointer-events-none"
                         >
                           <div
-                            style={{ backgroundColor: 'rgba(29, 78, 216, 0.90)' }}
-                            className="sinavmatik-blur-focus-card max-w-sm w-full rounded-2xl border-2 border-sky-300 px-5 py-4 text-center shadow-2xl space-y-2"
+                            style={{ backgroundColor: 'rgba(29, 78, 216, 0.94)' }}
+                            className="sinavmatik-blur-focus-card max-w-md w-full rounded-2xl border-[3px] border-sky-200 px-6 py-5 text-center shadow-2xl space-y-2.5"
                           >
-                            <div className="inline-flex items-center justify-center gap-2 text-white">
-                              <ZoomIn className="w-6 h-6 text-sky-200 shrink-0" />
-                              <span className="text-lg sm:text-xl font-extrabold tracking-tight">
+                            <div className="inline-flex items-center justify-center gap-2.5 text-white">
+                              <ZoomIn className="w-7 h-7 sm:w-8 sm:h-8 text-sky-200 shrink-0" />
+                              <span className="text-2xl sm:text-3xl font-black tracking-tight">
                                 Bulanıklık Kontrolü
                               </span>
                             </div>
-                            <p className="text-sm sm:text-base font-bold text-sky-100 leading-snug">
+                            <p className="text-base sm:text-xl font-extrabold text-white leading-snug">
                               Ekrana çift dokunun (%225) — Sol-üst ve çapraz sağ-alt iki köşeye
                               bakmak netliği anlamak için yeterlidir.
                             </p>
@@ -886,31 +894,84 @@ export const LiveCaptureStage: React.FC<LiveCaptureStageProps> = ({
                     )}
                   </div>
 
-                  {/* Kompakt Alt Onay Düğmeleri: "Yeniden Çek" vs "Tamam" */}
+                  {/* Kompakt Alt Onay Düğmeleri: "Yeniden Çek" (Emin misiniz korumalı) vs "Tamam • (N+1). Sayfayı Çek" */}
                   <div
                     style={{ paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}
                     className="px-2.5 pt-2 bg-slate-900 border-t border-slate-700 shrink-0"
                   >
-                    <div className="grid grid-cols-2 gap-2.5 max-w-lg mx-auto">
+                    <div className="grid grid-cols-12 gap-2.5 max-w-lg mx-auto">
                       <button
                         type="button"
-                        onClick={onRejectPendingCapture}
-                        className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-sm font-extrabold shadow cursor-pointer"
+                        data-testid="live-retake-btn"
+                        onClick={() => setConfirmRetakeOpen(true)}
+                        className="col-span-5 inline-flex items-center justify-center gap-1.5 px-2.5 py-2.5 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-xs sm:text-sm font-extrabold shadow cursor-pointer"
                       >
-                        <RotateCcw className="w-4 h-4" />
-                        Yeniden Çek
+                        <RotateCcw className="w-4 h-4 shrink-0" />
+                        <span>Yeniden Çek</span>
                       </button>
 
                       <button
                         type="button"
+                        data-testid="live-confirm-btn"
                         onClick={onConfirmPendingCapture}
-                        className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold shadow cursor-pointer"
+                        className="col-span-7 flex flex-col items-center justify-center px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white shadow cursor-pointer"
                       >
-                        <Check className="w-4 h-4" />
-                        Tamam
+                        <span className="inline-flex items-center justify-center gap-1.5 text-sm sm:text-base font-extrabold leading-tight">
+                          <Check className="w-4 h-4 shrink-0" />
+                          <span>Tamam • {nextCaptureNumber}. Sayfayı Çek</span>
+                        </span>
+                        <span className="text-[11px] font-bold text-emerald-100 leading-tight mt-0.5">
+                          Toplam {currentReviewCount} sayfa kaydedildi
+                        </span>
                       </button>
                     </div>
                   </div>
+
+                  {/* Yanlışlıkla "Yeniden Çek"e Basmayı Önleyen "Emin misiniz?" Onay Penceresi */}
+                  {confirmRetakeOpen && (
+                    <div
+                      data-testid="live-retake-confirm-modal"
+                      style={{ backgroundColor: 'rgba(2, 6, 23, 0.88)' }}
+                      className="absolute inset-0 z-40 flex items-center justify-center p-4"
+                    >
+                      <div className="bg-slate-900 border-2 border-rose-500 rounded-2xl max-w-sm w-full p-5 shadow-2xl space-y-4 text-center">
+                        <div className="w-12 h-12 rounded-2xl bg-rose-700 text-white flex items-center justify-center mx-auto shadow">
+                          <AlertTriangle className="w-6 h-6" />
+                        </div>
+                        <div className="space-y-1.5">
+                          <h3 className="text-base sm:text-lg font-extrabold text-white">
+                            Yeniden Çekmek İstediğinize Emin misiniz?
+                          </h3>
+                          <p className="text-xs sm:text-sm text-slate-200 leading-relaxed">
+                            <strong className="text-white">{pendingReviewPage.label}</strong> çekimi
+                            silinecek ve bu sınav kağıdını tekrar çekmeniz gerekecek.
+                          </p>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2.5 pt-1">
+                          <button
+                            type="button"
+                            data-testid="live-retake-cancel-btn"
+                            onClick={() => setConfirmRetakeOpen(false)}
+                            className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-slate-700 hover:bg-slate-600 border border-slate-500 text-white text-xs sm:text-sm font-extrabold cursor-pointer"
+                          >
+                            Vazgeç
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="live-retake-confirm-btn"
+                            onClick={() => {
+                              setConfirmRetakeOpen(false);
+                              onRejectPendingCapture();
+                            }}
+                            className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-xs sm:text-sm font-extrabold shadow cursor-pointer"
+                          >
+                            <RotateCcw className="w-4 h-4 shrink-0" />
+                            <span>Evet, Yeniden Çek</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 

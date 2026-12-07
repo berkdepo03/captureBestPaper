@@ -13,6 +13,17 @@ export interface ScannerReleaseNote {
  */
 export const PAGE_SCANNER_CHANGELOG: readonly ScannerReleaseNote[] = [
   {
+    version: '2.5.0',
+    date: '2026-12-07',
+    summary:
+      'Yeniden Çek için "Emin misiniz?" onayı, daha büyük Bulanıklık Kontrolü yazısı ve Tamam düğmesinde sıradaki sayfa göstergesi eklendi.',
+    changes: [
+      'Canlı onay ekranında "Yeniden Çek" düğmesine yanlışlıkla basılmasını önlemek için "Emin misiniz?" onay penceresi eklendi.',
+      '"Bulanıklık Kontrolü" uyarı kartının başlığı ve açıklaması daha büyük, yüksek kontrastlı ve okunaklı hâle getirildi.',
+      '"Tamam" düğmesi büyütülerek hem mevcut toplam kayıt sayısını hem de sıradaki çekim numarasını ("Tamam • N+1. Sayfayı Çek") gösterecek şekilde güncellendi.',
+    ],
+  },
+  {
     version: '2.4.0',
     date: '2026-12-07',
     summary:
@@ -62,7 +73,7 @@ export const PAGE_SCANNER_CHANGELOG: readonly ScannerReleaseNote[] = [
  * adreslerinden çekilir ve tarayıcının Cache API / IndexedDB deposunda önbelleklenir.
  */
 export const PAGE_SCANNER_CONFIG = {
-  version: '2.4.0',
+  version: '2.5.0',
   cacheNamespace: 'sinavmatik-page-scanner-models-v1',
   storageNamespace: 'sinavmatik-page-scanner-pages-v1',
 
