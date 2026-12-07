@@ -1146,18 +1146,24 @@ const LiveCameraAiOverlay: React.FC<LiveCameraAiOverlayProps> = ({
         ? '#f59e0b'
         : '#ef4444';
 
+  const isDuplicateNotice =
+    livePhase === 'awaiting-next' &&
+    Boolean(lastCaptureNotice && /zaten onaylanmış/i.test(lastCaptureNotice));
+
   const bannerTone =
-    livePhase === 'awaiting-next' || livePhase === 'processing'
-      ? 'bg-emerald-700 border-emerald-300 text-white'
-      : livePhase === 'bursting'
-        ? 'bg-sky-700 border-sky-300 text-white'
-        : livePhase === 'paused'
-          ? 'bg-amber-600 border-amber-300 text-white'
-          : framing?.marginColor === 'green'
-            ? 'bg-emerald-700 border-emerald-300 text-white'
-            : framing?.marginColor === 'amber'
-              ? 'bg-amber-600 border-amber-300 text-white'
-              : 'bg-rose-700 border-rose-300 text-white';
+    isDuplicateNotice
+      ? 'bg-amber-600 border-amber-300 text-white'
+      : livePhase === 'awaiting-next' || livePhase === 'processing'
+        ? 'bg-emerald-700 border-emerald-300 text-white'
+        : livePhase === 'bursting'
+          ? 'bg-sky-700 border-sky-300 text-white'
+          : livePhase === 'paused'
+            ? 'bg-amber-600 border-amber-300 text-white'
+            : framing?.marginColor === 'green'
+              ? 'bg-emerald-700 border-emerald-300 text-white'
+              : framing?.marginColor === 'amber'
+                ? 'bg-amber-600 border-amber-300 text-white'
+                : 'bg-rose-700 border-rose-300 text-white';
 
   const headline =
     livePhase === 'paused'
@@ -1370,6 +1376,12 @@ const LiveCameraAiOverlay: React.FC<LiveCameraAiOverlayProps> = ({
           )}
           <span>{headline}</span>
         </div>
+
+        {livePhase === 'searching' && lastCaptureNotice && (
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-900 border border-amber-400 text-amber-100 text-[11px] sm:text-xs font-bold shadow">
+            <span>{lastCaptureNotice}</span>
+          </div>
+        )}
 
         {livePhase === 'locking' && (
           <div className="w-48 h-2.5 bg-slate-900 rounded-full overflow-hidden border border-emerald-300 shadow">

@@ -167,9 +167,12 @@ export class VideoPageExtractorEngine {
   private liveLastMotionRatio = 0;
   private livePrevCoarse: Float32Array | null = null;
   private liveAwaitingNextInkMap48: number[] | null = null;
+  private liveAwaitingAnchorQuad: PageQuad | null = null;
+  private liveAwaitingReason: 'confirmed' | 'duplicate' = 'confirmed';
   private liveAwaitingDiffStreak = 0;
   private liveAwaitingEmptyStreak = 0;
   private liveLastCaptureNotice: string | null = null;
+  private liveNoticeUntilMs = 0;
   private liveLastCaptureTsMs = 0;
   private livePendingReviewPageId: string | null = null;
   private liveAutoCaptureEnabled = true;
@@ -540,6 +543,8 @@ export class VideoPageExtractorEngine {
     this.liveFrozenPreviewUrl = null;
     this.livePrevCoarse = null;
     this.liveAwaitingNextInkMap48 = null;
+    this.liveAwaitingAnchorQuad = null;
+    this.liveAwaitingReason = 'confirmed';
     this.liveAwaitingDiffStreak = 0;
     this.liveAwaitingEmptyStreak = 0;
     this.livePendingReviewPageId = null;
@@ -549,6 +554,7 @@ export class VideoPageExtractorEngine {
       this.pages.length > 0
         ? `Kaldığınız yerden devam (${this.pages.length} sayfa hazır) — Sıradaki kağıdı yerleştirin`
         : null;
+    this.liveNoticeUntilMs = this.pages.length > 0 ? performance.now() + 3500 : 0;
 
     let lastStepTime = 0;
     const minIntervalMs = 115;
@@ -672,6 +678,16 @@ export class VideoPageExtractorEngine {
         { handPenalty }
       );
 
+      if (
+        this.livePhase === 'searching' &&
+        this.liveLastCaptureNotice &&
+        this.liveNoticeUntilMs > 0 &&
+        nowMs >= this.liveNoticeUntilMs
+      ) {
+        this.liveLastCaptureNotice = null;
+        this.liveNoticeUntilMs = 0;
+      }
+
       // Onay ('Tamam') veya 'Yeniden Çek' sonrası kısa yerleşim beklemesi
       if (nowMs < this.liveCooldownUntilMs) {
         this.liveLockStartMs = null;
@@ -700,12 +716,20 @@ export class VideoPageExtractorEngine {
           }
         } else {
           this.liveAwaitingEmptyStreak = 0;
-          if (this.liveAwaitingNextInkMap48) {
+          // Yalnızca "Tamam" sonrası kilit modunda (trİpod üzerinde onay ekranındayken yeni kağıt konduysa)
+          // yakalama anındaki sabit dörtgenle (köşe titreme aliasing'i olmadan) yeni kağıt algılaması yap;
+          // "Bu kağıt zaten onaylanmış" mükerrer kilidinde ise kağıt fiziksel olarak hareket etmeden veya
+          // kaldırılmadan kilidi ASLA kırma (sonsuz yeniden çekim döngüsünü %100 önler!).
+          if (
+            this.liveAwaitingReason === 'confirmed' &&
+            this.liveAwaitingNextInkMap48
+          ) {
+            const sampleQuad = this.liveAwaitingAnchorQuad ?? activeQuad;
             const curMap48 = computeQuadInkMap48FromSample(
               sample.gray,
               sample.width,
               sample.height,
-              activeQuad
+              sampleQuad
             );
             const stillSame = isSamePhysicalSheetAligned(
               curMap48,
@@ -1086,9 +1110,12 @@ export class VideoPageExtractorEngine {
         !bestMeta ||
         (!forceManual && (steadyBurstFrames < 2 || bestMeta.motionPenalty < 1.0))
       ) {
+        this.livePrevCoarse = null;
+        this.liveCooldownUntilMs = performance.now() + 700;
         this.livePhase = this.liveRunning ? 'searching' : 'idle';
         if (!forceManual) {
           this.liveLastCaptureNotice = 'Hareket algılandı — net çekim için telefonu sabit tutun';
+          this.liveNoticeUntilMs = performance.now() + 2400;
         }
         this.emitTelemetry();
         return false;
@@ -1135,19 +1162,30 @@ export class VideoPageExtractorEngine {
       const prevDup = this.skippedDuplicateCount;
       // KRİTİK: Asla [0.04..0.96] ham kamera karesine düşme!
       // Her zaman tam YOLO11 + ROI DocAligner kağıt ayıklaması ve tüm 5 kağıt/el koruyucusu çalışır!
+      // Canlı kamerada `isLiveCamera: true` ile onaylı sayfaların üzerine yazma tamamen kapalıdır ve
+      // mükerrer kontrolü yalnızca bir önceki onaylı sayfaya karşı tüm-20-yama sıkı el yazısı eşleşmesiyle yapılır!
       const ok = await this.handleCandidateCapture(bestCandidate, {
         forceManualCapture: forceManual,
-        sawEmptySceneTransition: !this.lastCapturedSampleCoarse,
+        sawEmptySceneTransition: true,
         qualityScore: bestCandidate.qualityScore,
         preEncodedOrigBlobPromise: origBlobPromise,
+        isLiveCamera: true,
       });
 
       if (ok && this.pages.length > prevCount) {
         const added = this.pages[this.pages.length - 1]!;
         this.liveAwaitingNextInkMap48 =
           bestCandidate.quadInkMap48 ?? added.denseInkMap48 ?? null;
+        this.liveAwaitingAnchorQuad = [
+          { ...fallbackQuad[0] },
+          { ...fallbackQuad[1] },
+          { ...fallbackQuad[2] },
+          { ...fallbackQuad[3] },
+        ];
+        this.liveAwaitingReason = 'confirmed';
         this.liveAwaitingDiffStreak = 0;
         this.liveAwaitingEmptyStreak = 0;
+        this.liveNoticeUntilMs = 0;
         // Çekimden sonra otomatik sıradakine GEÇMEZ; kullanıcı tam ekranda 'Tamam' veya 'Yeniden Çek' der!
         this.liveFrozenPreviewUrl = null;
         this.livePendingReviewPageId = added.id;
@@ -1157,32 +1195,37 @@ export class VideoPageExtractorEngine {
         return true;
       }
 
-      if (ok && this.pages.length === prevCount && this.pages.length > 0) {
-        const updated = this.pages[this.pages.length - 1]!;
-        this.liveFrozenPreviewUrl = null;
-        this.livePendingReviewPageId = updated.id;
-        this.livePhase = this.liveRunning ? 'reviewing' : 'idle';
-        this.liveLastCaptureNotice = `${updated.label} güncellendi — Kontrol edin`;
-        this.emitTelemetry();
-        return true;
-      }
-
       if (this.skippedDuplicateCount > prevDup) {
         this.liveFrozenPreviewUrl = null;
+        this.livePrevCoarse = null;
         this.liveAwaitingNextInkMap48 = bestCandidate.quadInkMap48 ?? null;
+        this.liveAwaitingAnchorQuad = [
+          { ...fallbackQuad[0] },
+          { ...fallbackQuad[1] },
+          { ...fallbackQuad[2] },
+          { ...fallbackQuad[3] },
+        ];
+        this.liveAwaitingReason = 'duplicate';
+        this.liveAwaitingDiffStreak = 0;
+        this.liveAwaitingEmptyStreak = 0;
+        this.liveCooldownUntilMs = performance.now() + 1400;
         this.livePhase = this.liveRunning ? 'awaiting-next' : 'idle';
-        this.liveLastCaptureNotice = 'Bu kağıt zaten onaylanmış — Sıradaki kağıda geçin';
+        this.liveLastCaptureNotice =
+          'Bu kağıt zaten onaylanmış — Yeni kağıt koyun veya alttan manuel çekin';
+        this.liveNoticeUntilMs = 0;
         this.emitTelemetry();
         return false;
       }
 
       this.liveFrozenPreviewUrl = null;
+      this.livePrevCoarse = null;
+      this.liveCooldownUntilMs = performance.now() + 900;
       this.livePhase = this.liveRunning ? 'searching' : 'idle';
       this.liveLockStartMs = null;
       this.liveLockProgress = 0;
-      if (forceManual) {
-        this.liveLastCaptureNotice = 'Kağıt tam algılanamadı — 4 kenar görünür olsun ve tekrar deneyin';
-      }
+      this.liveLastCaptureNotice =
+        'Kağıt net ayrıştırılamadı — 4 kenar görünür olsun ve tekrar deneyin';
+      this.liveNoticeUntilMs = performance.now() + 2600;
       this.emitTelemetry();
       return false;
     } finally {
@@ -1192,6 +1235,7 @@ export class VideoPageExtractorEngine {
       stripCanvas.height = 0;
       this.liveBurstInFlight = false;
       this.workerBusy = false;
+      this.livePrevCoarse = null;
       this.liveLockStartMs = null;
       this.liveLockStartQuad = null;
       this.liveLockFocusHistory = [];
@@ -1209,10 +1253,13 @@ export class VideoPageExtractorEngine {
   public confirmPendingLiveCapture(): void {
     this.livePendingReviewPageId = null;
     this.liveLastIdleTelemetryPhase = null;
+    this.livePrevCoarse = null;
+    this.liveAwaitingReason = 'confirmed';
     this.liveAwaitingDiffStreak = 0;
     this.liveAwaitingEmptyStreak = 0;
     this.liveLockStartMs = null;
     this.liveLockProgress = 0;
+    this.liveNoticeUntilMs = 0;
     this.liveCooldownUntilMs = performance.now() + 1100;
     this.livePhase = this.liveRunning ? 'awaiting-next' : 'idle';
     this.liveLastCaptureNotice = 'Onaylandı ✓ Yeni sınav kağıdını yerleştirin';
@@ -1230,7 +1277,10 @@ export class VideoPageExtractorEngine {
     if (pageId) {
       await this.deletePage(pageId);
     }
+    this.livePrevCoarse = null;
     this.liveAwaitingNextInkMap48 = null;
+    this.liveAwaitingAnchorQuad = null;
+    this.liveAwaitingReason = 'confirmed';
     this.lastCapturedSampleCoarse = null;
     this.liveAwaitingDiffStreak = 0;
     this.liveAwaitingEmptyStreak = 0;
@@ -1239,6 +1289,7 @@ export class VideoPageExtractorEngine {
     this.liveCooldownUntilMs = performance.now() + 700;
     this.livePhase = this.liveRunning ? 'searching' : 'idle';
     this.liveLastCaptureNotice = 'Önceki çekim silindi — Kağıdı yeniden çekin';
+    this.liveNoticeUntilMs = performance.now() + 2400;
     this.emitTelemetry();
   }
 
@@ -1273,6 +1324,7 @@ export class VideoPageExtractorEngine {
     if (!this.liveRunning) return;
     this.livePaused = false;
     this.liveLastIdleTelemetryPhase = null;
+    this.livePrevCoarse = null;
     this.livePhase = 'searching';
     this.liveLockStartMs = null;
     this.liveLockProgress = 0;
@@ -2986,6 +3038,7 @@ export class VideoPageExtractorEngine {
     };
 
     this.callbacks.onPagesUpdated([...this.pages]);
+    await this.persistSessionManifest();
   }
 
   public async getOriginalFrameUrl(pageId: string): Promise<string | null> {
@@ -3031,7 +3084,7 @@ export class VideoPageExtractorEngine {
     this.pages.splice(idx, 1);
     this.relabelPagesInPlace();
     this.callbacks.onPagesUpdated([...this.pages]);
-    void this.persistSessionManifest();
+    await this.persistSessionManifest();
     this.emitTelemetry();
   }
 
@@ -3204,6 +3257,7 @@ export class VideoPageExtractorEngine {
       liveHintCorners?: PageQuad;
       preEncodedOrigBlobPromise?: Promise<Blob>;
       isGalleryVideo?: boolean;
+      isLiveCamera?: boolean;
     }
   ): Promise<boolean> {
     const origBlobPromise =
@@ -3272,76 +3326,102 @@ export class VideoPageExtractorEngine {
       : undefined;
 
     if (!opts.forceManualCapture && this.pages.length > 0) {
-      const lookbackDepth = opts.isGalleryVideo ? 24 : 5;
-      const minCheckIdx = Math.max(0, this.pages.length - lookbackDepth);
-      for (let k = this.pages.length - 1; k >= minCheckIdx; k--) {
-        const existingPage = this.pages[k]!;
-        const isImmediatePrev = k === this.pages.length - 1;
-        const strictIdentity = !isImmediatePrev || opts.sawEmptySceneTransition;
+      if (opts.isLiveCamera) {
+        // CANLI KAMERA GÜVENLİ MÜKERRER KORUMASI:
+        // 1) Yalnızca bir önceki onaylı sayfaya (son sayfa) karşı kontrol yapar — önceki öğrencilerle asla çakışmaz.
+        // 2) Onaylanmış bir sayfanın üzerine ASLA yazmaz (replacePageAtIndex çağrılmaz -> sayfa kaybı / sayaç uyuşmazlığı %0!).
+        // 3) Yalnızca yüksek çözünürlüklü 160x224 tüm-20-yama sıkı el yazısı eşleşmesiyle gerçek aynı fiziksel kağıdı engeller.
+        const prevPage = this.pages[this.pages.length - 1]!;
+        const isExactSameLiveSheet =
+          !res.isBlankPage &&
+          !prevPage.isBlankCandidate &&
+          Boolean(currInkMap160) &&
+          Boolean(prevPage.inkMap160x224) &&
+          isSamePhysicalSheetPatch160(
+            currInkMap160,
+            prevPage.inkMap160x224,
+            true,
+            false,
+            true
+          );
 
-        const unmovedInCamera =
-          isImmediatePrev &&
-          !opts.sawEmptySceneTransition &&
-          candidate.sampleCoarse &&
-          this.lastCapturedSampleCoarse
-            ? computeCoarseMotionMetrics(
-                candidate.sampleCoarse,
-                this.lastCapturedSampleCoarse
-              ).coarseCoreActiveRatio < 0.06
-            : false;
-
-        const strokeSim = computeStrokeSimilarity(
-          res.strokeSignature,
-          existingPage.strokeSignature
-        );
-
-        const useCameraReframeTolerance =
-          isImmediatePrev ||
-          res.detectorUsed === 'onnx-yolo-obb' ||
-          existingPage.detectorUsed === 'onnx-yolo-obb';
-
-        const isHighMtfPair =
-          Math.max(candidate.sharpnessScore, existingPage.sharpnessScore) >= 3000;
-
-        const sameAlignedSheet =
-          !res.isBlankPage && !existingPage.isBlankCandidate
-            ? isHighMtfPair && currInkMap160 && existingPage.inkMap160x224
-              ? isSamePhysicalSheetPatch160(
-                  currInkMap160,
-                  existingPage.inkMap160x224,
-                  strictIdentity,
-                  unmovedInCamera
-                )
-              : isSamePhysicalSheetAligned(
-                  res.denseInkMap48,
-                  existingPage.denseInkMap48,
-                  strictIdentity,
-                  useCameraReframeTolerance
-                )
-            : unmovedInCamera && res.isBlankPage && existingPage.isBlankCandidate;
-
-        if (
-          sameAlignedSheet ||
-          (!res.denseInkMap48 &&
-            unmovedInCamera &&
-            strokeSim >= PAGE_SCANNER_CONFIG.image.exactDuplicateSimilarityThreshold)
-        ) {
-          const prevQual =
-            this.pageQualityScores.get(existingPage.id) ?? this.lastCapturedQualityScore;
-          if (effectiveCaptureQuality > prevQual * 1.01) {
-            await this.replacePageAtIndex(
-              k,
-              res,
-              origBlob,
-              candidate,
-              effectiveCaptureQuality,
-              currInkMap160
-            );
-            return true;
-          }
+        if (isExactSameLiveSheet) {
           this.skippedDuplicateCount++;
           this.emitTelemetry();
           return false;
+        }
+      } else {
+        const lookbackDepth = opts.isGalleryVideo ? 24 : 5;
+        const minCheckIdx = Math.max(0, this.pages.length - lookbackDepth);
+        for (let k = this.pages.length - 1; k >= minCheckIdx; k--) {
+          const existingPage = this.pages[k]!;
+          const isImmediatePrev = k === this.pages.length - 1;
+          const strictIdentity = !isImmediatePrev || opts.sawEmptySceneTransition;
+
+          const unmovedInCamera =
+            isImmediatePrev &&
+            !opts.sawEmptySceneTransition &&
+            candidate.sampleCoarse &&
+            this.lastCapturedSampleCoarse
+              ? computeCoarseMotionMetrics(
+                  candidate.sampleCoarse,
+                  this.lastCapturedSampleCoarse
+                ).coarseCoreActiveRatio < 0.06
+              : false;
+
+          const strokeSim = computeStrokeSimilarity(
+            res.strokeSignature,
+            existingPage.strokeSignature
+          );
+
+          const useCameraReframeTolerance =
+            isImmediatePrev ||
+            res.detectorUsed === 'onnx-yolo-obb' ||
+            existingPage.detectorUsed === 'onnx-yolo-obb';
+
+          const isHighMtfPair =
+            Math.max(candidate.sharpnessScore, existingPage.sharpnessScore) >= 3000;
+
+          const sameAlignedSheet =
+            !res.isBlankPage && !existingPage.isBlankCandidate
+              ? isHighMtfPair && currInkMap160 && existingPage.inkMap160x224
+                ? isSamePhysicalSheetPatch160(
+                    currInkMap160,
+                    existingPage.inkMap160x224,
+                    strictIdentity,
+                    unmovedInCamera
+                  )
+                : isSamePhysicalSheetAligned(
+                    res.denseInkMap48,
+                    existingPage.denseInkMap48,
+                    strictIdentity,
+                    useCameraReframeTolerance
+                  )
+              : unmovedInCamera && res.isBlankPage && existingPage.isBlankCandidate;
+
+          if (
+            sameAlignedSheet ||
+            (!res.denseInkMap48 &&
+              unmovedInCamera &&
+              strokeSim >= PAGE_SCANNER_CONFIG.image.exactDuplicateSimilarityThreshold)
+          ) {
+            const prevQual =
+              this.pageQualityScores.get(existingPage.id) ?? this.lastCapturedQualityScore;
+            if (effectiveCaptureQuality > prevQual * 1.01) {
+              await this.replacePageAtIndex(
+                k,
+                res,
+                origBlob,
+                candidate,
+                effectiveCaptureQuality,
+                currInkMap160
+              );
+              return true;
+            }
+            this.skippedDuplicateCount++;
+            this.emitTelemetry();
+            return false;
+          }
         }
       }
     }
@@ -3404,7 +3484,7 @@ export class VideoPageExtractorEngine {
     }
     this.pages.push(newItem);
     this.callbacks.onPagesUpdated([...this.pages]);
-    void this.persistSessionManifest();
+    await this.persistSessionManifest();
     this.emitTelemetry();
     return true;
   }

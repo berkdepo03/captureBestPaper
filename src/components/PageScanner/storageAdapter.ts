@@ -23,6 +23,7 @@ export class StorageAdapter {
   private idbDatabase: IDBDatabase | null = null;
   private readonly memoryStore = new Map<string, Blob>();
   private readonly memoryPrefs = new Map<string, string>();
+  private manifestWriteQueue: Promise<void> = Promise.resolve();
 
   constructor(sessionId?: string) {
     this.sessionId =
@@ -221,28 +222,34 @@ export class StorageAdapter {
     }
   }
 
-  public async saveSessionManifest(manifestJson: string): Promise<void> {
-    await this.init();
-    const blob = new Blob([manifestJson], { type: 'application/json' });
-    if (this.opfsRootDir) {
-      try {
-        const fh = await this.opfsRootDir.getFileHandle(ACTIVE_MANIFEST_OPFS_FILE, {
-          create: true,
-        });
-        const wr = await fh.createWritable();
-        await wr.write(blob);
-        await wr.close();
-      } catch {
-        // IndexedDB'ye yazmaya devam et
-      }
-    }
-    if (this.idbDatabase) {
-      try {
-        await this.idbPut(ACTIVE_MANIFEST_IDB_KEY, blob);
-      } catch {
-        // Yoksay
-      }
-    }
+  public saveSessionManifest(manifestJson: string): Promise<void> {
+    const task = this.manifestWriteQueue
+      .catch(() => undefined)
+      .then(async () => {
+        await this.init();
+        const blob = new Blob([manifestJson], { type: 'application/json' });
+        if (this.opfsRootDir) {
+          try {
+            const fh = await this.opfsRootDir.getFileHandle(ACTIVE_MANIFEST_OPFS_FILE, {
+              create: true,
+            });
+            const wr = await fh.createWritable();
+            await wr.write(blob);
+            await wr.close();
+          } catch {
+            // IndexedDB'ye yazmaya devam et
+          }
+        }
+        if (this.idbDatabase) {
+          try {
+            await this.idbPut(ACTIVE_MANIFEST_IDB_KEY, blob);
+          } catch {
+            // Yoksay
+          }
+        }
+      });
+    this.manifestWriteQueue = task;
+    return task;
   }
 
   public async loadSessionManifest(): Promise<string | null> {
@@ -267,21 +274,27 @@ export class StorageAdapter {
     return null;
   }
 
-  public async clearSessionManifest(): Promise<void> {
-    if (this.opfsRootDir) {
-      try {
-        await this.opfsRootDir.removeEntry(ACTIVE_MANIFEST_OPFS_FILE);
-      } catch {
-        // Yoksay
-      }
-    }
-    if (this.idbDatabase) {
-      try {
-        await this.idbDelete(ACTIVE_MANIFEST_IDB_KEY);
-      } catch {
-        // Yoksay
-      }
-    }
+  public clearSessionManifest(): Promise<void> {
+    const task = this.manifestWriteQueue
+      .catch(() => undefined)
+      .then(async () => {
+        if (this.opfsRootDir) {
+          try {
+            await this.opfsRootDir.removeEntry(ACTIVE_MANIFEST_OPFS_FILE);
+          } catch {
+            // Yoksay
+          }
+        }
+        if (this.idbDatabase) {
+          try {
+            await this.idbDelete(ACTIVE_MANIFEST_IDB_KEY);
+          } catch {
+            // Yoksay
+          }
+        }
+      });
+    this.manifestWriteQueue = task;
+    return task;
   }
 
   /**

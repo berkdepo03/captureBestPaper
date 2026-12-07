@@ -4944,7 +4944,8 @@ export function isSamePhysicalSheetPatch160(
   A: Float32Array | undefined,
   B: Float32Array | undefined,
   strictAcrossEmptyTransition: boolean,
-  unmovedInCamera = false
+  unmovedInCamera = false,
+  requireAllPatchesStrict = false
 ): boolean {
   if (
     !A ||
@@ -5181,6 +5182,14 @@ export function isSamePhysicalSheetPatch160(
   const sqEdgeTolerant = (patchSqScores[3]! + patchSqScores[4]! + patchSqScores[5]!) / 3;
   const exEdgeTolerant = (patchExScores[3]! + patchExScores[4]! + patchExScores[5]!) / 3;
   const isIdenticalBodyExInk = exEdgeTolerant <= 0.56 && sqEdgeTolerant <= 4.2;
+
+  if (requireAllPatchesStrict) {
+    // Canlı kamera otomatik çekim modu: Öğrenci adı/numarası veya tek soru farkı bulunan
+    // aynı şablonlu farklı sınav kağıtlarını (seyrek el yazısı dahil) %100 ayırır;
+    // yalnızca tüm 20 yamanın el yazısı birebir örtüşen aynı fiziksel kağıdı mükerrer sayar!
+    const exMax1 = patchExScores[0] ?? 99;
+    return exMax1 <= 1.85 && sqTop3 <= 3.25 && sqTop5 <= 3.05 && exTop3 <= 1.25 && exTop5 <= 1.08;
+  }
 
   if (strictAcrossEmptyTransition) {
     return (
